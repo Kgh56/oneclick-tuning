@@ -1513,7 +1513,7 @@ class WebTests(Basis):
         self.assertIn("Anfrage", r.json["fehler"])
         # Pflichtfelder und erlaubte Loesungen
         self.assertIn("Modell", self.anfrage(aid, fahrzeug={**self.FAHRZEUG, "modell": "  "}).json["fehler"])
-        self.assertIn("mindestens eine", self.anfrage(aid, wunsch=["original", "dpf"]).json["fehler"])
+        self.assertIn("mindestens eine", self.anfrage(aid, wunsch=["gibtsnicht", "dpf"]).json["fehler"])   # nur bekannte Loesungen
         j = self.anfrage(aid).json
         self.assertEqual((j["status"], j["typ"], j["option"]), ("WARTET", "anfrage", "stage1+popsbangs"))
         self.assertEqual(j["fahrzeug"], "VW · Golf 7 · 2016 · 2.0 TDI 150 PS")
@@ -1560,7 +1560,16 @@ class WebTests(Basis):
         self.assertIn("nicht mehr auf dem Server", self.anfrage("0" * 32).json["fehler"])
         info = self.kunde.get("/api/info").json
         self.assertIn({"key": "popsbangs", "name": "Pops & Bangs"}, info["optionen"])
-        self.assertNotIn("original", [o["key"] for o in info["optionen"]])
+        self.assertEqual(info["optionen"][-1], {"key": "original", "name": "Original (Rückrüsten)"})   # Back 2 Stock anfragbar
+        # Original (Rueckruesten / Back 2 Stock) anfragen - nur allein, nicht zusammen mit Tuning-Loesungen
+        aid2 = self.kunde.post("/api/pruefen", data={"datei": (io.BytesIO(bytes(zufall(GROESSE, 55))), "getunt.bin")},
+                               content_type="multipart/form-data").json["id"]   # nichts im Archiv -> Anfrage
+        r = self.anfrage(aid2, wunsch=["stage1", "original"])
+        self.assertEqual(r.status_code, 422)
+        self.assertIn("bitte allein anfragen", r.json["fehler"])
+        j = self.anfrage(aid2, wunsch=["original"]).json
+        self.assertEqual((j.get("option"), j.get("status")), ("original", "WARTET"), j)
+        self.assertIn("Original (Rückrüsten)", html.unescape(self.admin().get(f"/auftrag/{aid2}").text))
 
     def test_ablehnen_mit_grund(self):
         aid = self.hochladen(self.golf)

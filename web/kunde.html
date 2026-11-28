@@ -3384,11 +3384,18 @@ function anfrageZeigen() {
       k.querySelector("span:last-child").appendChild(p);
     }
     k.addEventListener("click", () => {
-      zustand.wunsch.has(o.key) ? zustand.wunsch.delete(o.key) : zustand.wunsch.add(o.key);
-      k.classList.toggle("an", zustand.wunsch.has(o.key));
+      const an = !zustand.wunsch.has(o.key);
+      // Original (Back 2 Stock) gibt es nur allein - zusammen mit Tuning-Loesungen ergibt es keinen Sinn
+      if (an && (o.key === zustand.original || zustand.wunsch.has(zustand.original))) zustand.wunsch.clear();
+      an ? zustand.wunsch.add(o.key) : zustand.wunsch.delete(o.key);
+      wunsch.querySelectorAll(".loesung").forEach(x => x.classList.toggle("an", zustand.wunsch.has(x.dataset.key)));
     });
     wunsch.appendChild(k);
   });
+  if (zustand.modus === "original" && zustand.optionen.some(o => o.key === zustand.original)) {   // aus "Original wiederherstellen"
+    zustand.wunsch.add(zustand.original);
+    wunsch.querySelector(`.loesung[data-key="${zustand.original}"]`).classList.add("an");
+  }
   if (!zustand.optionen.length) wunsch.innerHTML = '<p class="leise">Keine Verbindung zum Server – bitte Seite neu laden.</p>';
   $("#af-kontakt").value = $("#kontakt").value;
   $("#af-senden").disabled = false; $("#af-senden").textContent = "Anfrage senden";

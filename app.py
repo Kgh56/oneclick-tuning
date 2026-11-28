@@ -1196,10 +1196,12 @@ def anfrage_abschicken(aid: str, fahrzeug: dict, wunsch: list, nachricht: str, k
         if pflicht and not wert:
             raise Abgelehnt(f"Bitte „{titel}“ angeben.")
         fz[feld] = wert
-    erlaubt = oneclick.optionen()
+    erlaubt = [*oneclick.optionen(), oneclick.ORIGINAL]   # auch das Original (Rueckruesten / Back 2 Stock)
     wunsch = [o for o in erlaubt if o in wunsch]   # Reihenfolge wie im Archiv, nur bekannte Loesungen
     if not wunsch:
         raise Abgelehnt("Bitte mindestens eine gewünschte Lösung auswählen.")
+    if oneclick.ORIGINAL in wunsch and len(wunsch) > 1:
+        raise Abgelehnt(f"„{option_namen()[oneclick.ORIGINAL]}“ bitte allein anfragen – zusammen mit Tuning-Lösungen geht es nicht.")
     with sperre:
         auftrag = finde_auftrag(aid)
         if auftrag is None:
@@ -1894,7 +1896,7 @@ def api_info():
     namen = option_namen()
     return jsonify(firma=PROGRAMM_NAME, api=1, ui=str(KUNDENSEITE.stat().st_mtime_ns),
                    original=oneclick.ORIGINAL,
-                   optionen=[{"key": o, "name": namen[o]} for o in oneclick.optionen()],   # fuer Anfragen
+                   optionen=[{"key": o, "name": namen[o]} for o in [*oneclick.optionen(), oneclick.ORIGINAL]],   # fuer Anfragen
                    fahrzeug_felder=[{"key": f, "name": n, "pflicht": p} for f, n, p in FAHRZEUG_FELDER],
                    zahlung_aktiv=zahlung_aktiv(), preise=preise() if zahlung_aktiv() else {},
                    support_whatsapp=lade_config().get("support_whatsapp", STANDARD_WHATSAPP))
