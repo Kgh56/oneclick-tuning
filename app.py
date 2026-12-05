@@ -275,7 +275,8 @@ def mail_hinweis() -> str:
             f"auf {kunden_adresse()} unter „Support“.")
 
 
-def mail_html(titel: str, text: str, box: str = "", box_unter: str = "", code: bool = False, firma: str = "") -> str:
+def mail_html(titel: str, text: str, box: str = "", box_unter: str = "", code: bool = False, firma: str = "",
+              hinweis: str = "") -> str:
     """Gestaltete HTML-Mail (Tabellen + Inline-Stile, damit Outlook/Gmail/Apple Mail sie gleich zeigen).
     Das Logo kommt als eingebettetes Bild (cid:logo)."""
     e = html.escape
@@ -315,11 +316,12 @@ def mail_html(titel: str, text: str, box: str = "", box_unter: str = "", code: b
 <p style="margin:4px 0 0;font-size:15px;line-height:1.6;color:#3b4252">Viele Grüße<br><b>{e(firma)}</b></p>
 </td></tr>
 <tr><td style="padding:18px 28px 24px;border-top:1px solid #e6e9f0;font-size:12px;line-height:1.6;color:#8b93a5">
-{e(mail_hinweis())}<br>{e(firma)}{links}</td></tr>
+{e(hinweis or mail_hinweis())}<br>{e(firma)}{links}</td></tr>
 </table></td></tr></table></body></html>"""
 
 
-def mail_senden(an: str, betreff: str, text: str, titel: str = "", box: str = "", box_unter: str = "", code: bool = False):
+def mail_senden(an: str, betreff: str, text: str, titel: str = "", box: str = "", box_unter: str = "", code: bool = False,
+                hinweis: str = ""):
     """E-Mail verschicken (gestaltete HTML-Fassung mit Logo + reine Textfassung).
     Wirft RuntimeError mit verstaendlicher Meldung."""
     cfg = lade_config()
@@ -334,8 +336,8 @@ def mail_senden(an: str, betreff: str, text: str, titel: str = "", box: str = ""
     m["Date"] = formatdate(localtime=True)
     m["Message-ID"] = make_msgid(domain=absender.rpartition("@")[2] or None)
     kasten = f"\n\n{box}" + (f"\n{box_unter}" if box_unter else "") if box and not code else ""
-    m.set_content(f"{text}{kasten}\n\nViele Grüße\n{firma}\n\n—\n{mail_hinweis()}")
-    m.add_alternative(mail_html(titel or betreff, text, box, box_unter, code, firma), subtype="html")
+    m.set_content(f"{text}{kasten}\n\nViele Grüße\n{firma}\n\n—\n{hinweis or mail_hinweis()}")
+    m.add_alternative(mail_html(titel or betreff, text, box, box_unter, code, firma, hinweis), subtype="html")
     if MAIL_LOGO.exists():
         m.get_payload()[1].add_related(MAIL_LOGO.read_bytes(), "image", "png", cid="<logo>")
     port = int(cfg.get("smtp_port") or 587)
@@ -1778,6 +1780,129 @@ def admin_kunden():
                      for s, k in lade_kunden().items()),
                     key=lambda k: k.get("seit", ""), reverse=True)
     return render_template("kunden.html", kunden=kunden, neues_passwort=session.pop("neues_passwort", None), euro=euro)
+
+
+# ---------------------------------------------------------------------------
+# Rundmail: eine E-Mail an alle Kunden (z. B. "Support faellt heute aus") - im Design der automatischen E-Mails
+# ---------------------------------------------------------------------------
+
+RUNDMAIL_PAUSE = 1.0   # Sekunden zwischen zwei E-Mails (schont das Postfach, Anbieter begrenzen sonst)
+rundmail_lauf = {"laeuft": False}
+rundmail_sperre = threading.Lock()
+WOCHENTAGE = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
+MONATE = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"]
+
+
+def rundmail_empfaenger() -> list:
+    """E-Mail-Adressen aller Kundenkonten - gesperrte nicht, jede Adresse nur einmal."""
+    gesehen, liste = set(), []
+    for k in lade_kunden().values():
+        adresse = str(k.get("name") or "").strip()
+        if k.get("gesperrt") or not KONTO_EMAIL.fullmatch(adresse) or adresse.lower() in gesehen:
+            continue
+        gesehen.add(adresse.lower())
+        liste.append(adresse)
+    return sorted(liste, key=str.lower)
+
+
+def rundmail_hinweis() -> str:
+    return (f"Du bekommst diese E-Mail, weil du ein Kundenkonto bei {PROGRAMM_NAME} hast. Bitte nicht direkt antworten – "
+            f"bei Fragen erreichst du uns auf {kunden_adresse()} unter „Support“.")
+
+
+def rundmail_felder(form) -> dict:
+    def feld(name, laenge, zeilen=False):
+        wert = str(form.get(name) or "").replace("\r\n", "\n").strip()[:laenge]
+        return wert if zeilen else " ".join(wert.split())
+    return {"betreff": feld("betreff", 150), "titel": feld("titel", 150), "text": feld("text", 5000, zeilen=True),
+            "box": feld("box", 200), "box_unter": feld("box_unter", 200)}
+
+
+def rundmail_senden(empfaenger: list, f: dict, hinweis: str):
+    """Im Hintergrund an jeden Kunden einzeln - niemand sieht die Adressen der anderen."""
+    fehler = []
+    for i, an in enumerate(empfaenger):
+        try:
+            mail_senden(an, f["betreff"], f["text"], titel=f["titel"], box=f["box"], box_unter=f["box_unter"], hinweis=hinweis)
+        except RuntimeError as e:
+            fehler.append(f"{an}: {e}")
+        with rundmail_sperre:
+            rundmail_lauf.update(gesendet=i + 1 - len(fehler), anzahl_fehler=len(fehler), fehler=fehler[-20:])
+        if len(fehler) >= 3 and len(fehler) == i + 1:   # die ersten drei gingen nicht -> Postfach/Zugang pruefen, nicht weiter
+            with rundmail_sperre:
+                rundmail_lauf["abgebrochen"] = True
+            break
+        if i + 1 < len(empfaenger):
+            time.sleep(RUNDMAIL_PAUSE)
+    with rundmail_sperre:
+        rundmail_lauf["ende"] = datetime.now().isoformat(timespec="seconds")
+        eintrag = {k: rundmail_lauf.get(k) for k in ("start", "ende", "betreff", "gesamt", "gesendet", "anzahl_fehler", "abgebrochen")}
+    try:
+        speichere_config({"rundmail_verlauf": (lade_config().get("rundmail_verlauf") or [])[-9:] + [eintrag]})
+    finally:   # erst wenn der Verlauf gespeichert ist, gilt die Rundmail als fertig
+        with rundmail_sperre:
+            rundmail_lauf["laeuft"] = False
+
+
+@app.route("/admin/rundmail", methods=["GET", "POST"])
+@admin_noetig
+def admin_rundmail():
+    empfaenger = rundmail_empfaenger()
+    f = rundmail_felder(request.form) if request.method == "POST" else rundmail_felder({})
+    if request.method == "POST":
+        aktion = request.form.get("aktion", "")
+        firma = lade_config().get("firmenname") or PROGRAMM_NAME
+        if aktion == "vorschau":
+            vorschau = mail_html(f["titel"] or f["betreff"] or "Betreff", f["text"] or "Hier steht dein Text …", f["box"], f["box_unter"],
+                                 firma=firma, hinweis=rundmail_hinweis())
+            return app.response_class(vorschau.replace('src="cid:logo"', 'src="/bilder/mail-logo.png"'), mimetype="text/html")
+        fehlt = [n for n, w in (("Betreff", f["betreff"]), ("Text", f["text"])) if not w]
+        if aktion not in ("test", "senden"):
+            abort(400)
+        if fehlt:
+            flash(f"Bitte {' und '.join(fehlt)} ausfüllen.")
+        elif not mail_aktiv():
+            flash("Der E-Mail-Versand ist noch nicht eingerichtet – unter Einstellungen → E-Mail-Versand eintragen.")
+        elif aktion == "test":
+            an = str(request.form.get("test_an") or "").strip()
+            if not KONTO_EMAIL.fullmatch(an):
+                flash("Bitte eine gültige E-Mail-Adresse für die Testmail eingeben.")
+            else:
+                try:
+                    mail_senden(an, f"[Test] {f['betreff']}", f["text"], titel=f["titel"], box=f["box"], box_unter=f["box_unter"],
+                                hinweis=rundmail_hinweis())
+                    flash(f"Testmail an {an} geschickt – schau in dein Postfach. Wenn alles passt, unten an alle senden.")
+                except RuntimeError as e:
+                    flash(str(e))
+        elif request.form.get("bestaetigt") != "1":
+            flash("Bitte das Häkchen setzen, dass die E-Mail an alle Kunden gehen soll.")
+        elif not empfaenger:
+            flash("Es gibt noch keine Kundenkonten mit E-Mail-Adresse.")
+        else:
+            with rundmail_sperre:
+                if rundmail_lauf.get("laeuft"):
+                    flash("Es wird gerade schon eine Rundmail verschickt – bitte warten, bis sie fertig ist.")
+                    return redirect(url_for("admin_rundmail") + "#stand")
+                rundmail_lauf.clear()
+                rundmail_lauf.update(laeuft=True, start=datetime.now().isoformat(timespec="seconds"), betreff=f["betreff"],
+                                     gesamt=len(empfaenger), gesendet=0, anzahl_fehler=0, fehler=[])
+            threading.Thread(target=rundmail_senden, args=(empfaenger, f, rundmail_hinweis()), daemon=True).start()
+            flash(f"Die Rundmail wird jetzt an {len(empfaenger)} Kunden verschickt – jeder bekommt sie einzeln.")
+            return redirect(url_for("admin_rundmail") + "#stand")
+    jetzt = datetime.now()
+    with rundmail_sperre:
+        lauf = dict(rundmail_lauf)
+    return render_template("rundmail.html", titel="Rundmail", f=f, anzahl=len(empfaenger), mail_bereit=mail_aktiv(),
+                           test_an=lade_config().get("smtp_absender", ""), lauf=lauf,
+                           verlauf=list(reversed(lade_config().get("rundmail_verlauf") or [])),
+                           heute=f"{WOCHENTAGE[jetzt.weekday()]}, {jetzt.day}. {MONATE[jetzt.month - 1]}")
+
+
+@app.route("/admin/rundmail/stand")
+@admin_noetig
+def admin_rundmail_stand():
+    with rundmail_sperre:
+        return jsonify(dict(rundmail_lauf))
 
 
 @app.route("/api/konto/auftraege")
@@ -4444,6 +4569,7 @@ document.getElementById('zurueck-programm').addEventListener('mousedown',functio
 <a href="{{ url_for('admin') }}"{{ ' class=an' if ep in ('admin','auftrag_ansicht','auftrag_suche') }}><svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>Aufträge</a>
 <a href="{{ url_for('admin_tickets') }}"{{ ' class=an' if ep in ('admin_tickets','admin_ticket') }}><svg viewBox="0 0 24 24"><path d="M4 14v-2a8 8 0 0 1 16 0v2"/><rect x="3" y="13" width="4" height="6" rx="1.5"/><rect x="17" y="13" width="4" height="6" rx="1.5"/></svg>Tickets{% if tickets_offen %}<i>{{ tickets_offen }}</i>{% endif %}</a>
 <a href="{{ url_for('admin_kunden') }}"{{ ' class=an' if ep == 'admin_kunden' }}><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18.5 14.3c1.8.8 3 2.8 3 5.7"/></svg>Kunden</a>
+<a href="{{ url_for('admin_rundmail') }}"{{ ' class=an' if ep == 'admin_rundmail' }}><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3.5 7 8.5 6 8.5-6"/></svg>Rundmail</a>
 <a href="{{ url_for('admin_umsatz') }}"{{ ' class=an' if ep == 'admin_umsatz' }}><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>Umsatz</a>
 <a href="{{ url_for('admin_archiv') }}"{{ ' class=an' if ep == 'admin_archiv' }}><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/></svg>Archiv</a>
 <a href="{{ url_for('admin_archiv') }}#preise"><svg viewBox="0 0 24 24"><path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.5"/></svg>Preise</a>
@@ -4457,9 +4583,10 @@ document.getElementById('zurueck-programm').addEventListener('mousedown',functio
 <a href="{{ url_for('admin_tickets') }}"{{ ' class=an' if ep in ('admin_tickets','admin_ticket') }}><svg viewBox="0 0 24 24"><path d="M4 14v-2a8 8 0 0 1 16 0v2"/><rect x="3" y="13" width="4" height="6" rx="1.5"/><rect x="17" y="13" width="4" height="6" rx="1.5"/></svg><span>Tickets</span>{% if tickets_offen %}<i>{{ tickets_offen }}</i>{% endif %}</a>
 <a href="{{ url_for('admin_kunden') }}"{{ ' class=an' if ep == 'admin_kunden' }}><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18.5 14.3c1.8.8 3 2.8 3 5.7"/></svg><span>Kunden</span></a>
 <a href="{{ url_for('admin_umsatz') }}"{{ ' class=an' if ep == 'admin_umsatz' }}><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg><span>Umsatz</span></a>
-<button type="button" id="aa-mehr"{{ ' class=an' if ep in ('admin_archiv','sortieren','einstellungen') or ep.startswith('eigenes_file') }}><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg><span>Mehr</span>{% if zu_sortieren %}<i>{{ zu_sortieren }}</i>{% endif %}</button>
+<button type="button" id="aa-mehr"{{ ' class=an' if ep in ('admin_archiv','sortieren','einstellungen','admin_rundmail') or ep.startswith('eigenes_file') }}><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg><span>Mehr</span>{% if zu_sortieren %}<i>{{ zu_sortieren }}</i>{% endif %}</button>
 </nav>
 <div class="aa-blatt" id="aa-blatt" hidden><div class="aa-blatt-karte" role="dialog" aria-modal="true" aria-label="Mehr"><span class="aa-griff"></span>
+<a href="{{ url_for('admin_rundmail') }}"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3.5 7 8.5 6 8.5-6"/></svg>Rundmail an alle</a>
 <a href="{{ url_for('admin_archiv') }}"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/></svg>Archiv</a>
 <a href="{{ url_for('admin_archiv') }}#preise"><svg viewBox="0 0 24 24"><path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.5"/></svg>Preise</a>
 {% if zu_sortieren %}<a href="{{ url_for('sortieren') }}"><svg viewBox="0 0 24 24"><path d="M4 6h16M7 12h10M10 18h4"/></svg>Sortieren<b>{{ zu_sortieren }}</b></a>{% endif %}
@@ -4476,6 +4603,7 @@ b.addEventListener('click',function(e){if(e.target===b||e.target.closest('a'))b.
 <a href="{{ url_for('admin') }}"{{ ' class=an' if ep in ('admin','auftrag_ansicht') }}>Aufträge</a>
 <a href="{{ url_for('admin_tickets') }}"{{ ' class=an' if ep in ('admin_tickets','admin_ticket') }}>Tickets{% if tickets_offen %} ({{ tickets_offen }}){% endif %}</a>
 <a href="{{ url_for('admin_kunden') }}"{{ ' class=an' if ep == 'admin_kunden' }}>Kunden</a>
+<a href="{{ url_for('admin_rundmail') }}"{{ ' class=an' if ep == 'admin_rundmail' }}>Rundmail</a>
 <a href="{{ url_for('admin_umsatz') }}"{{ ' class=an' if ep == 'admin_umsatz' }}>Umsatz</a>
 <a href="{{ url_for('admin_archiv') }}"{{ ' class=an' if ep == 'admin_archiv' }}>Archiv</a>
 <a href="{{ url_for('admin_archiv') }}#preise">Preise</a>
@@ -5262,6 +5390,128 @@ document.querySelectorAll('#kunden-tabelle tr[data-name]').forEach(function(r){r
 {% else %}<p class="leise">Noch keine Kunden registriert. Sobald sich jemand registriert, erscheint er hier (und du bekommst eine Telegram-Meldung).</p>{% endif %}
 </div>
 {% endblock %}""",
+
+"rundmail.html": """{% extends "basis.html" %}{% block inhalt %}
+<div class="karte"><h1>Rundmail an alle Kunden</h1>
+<p class="leise" style="margin-top:-8px">Geht an <b>{{ anzahl }}</b> Kundenkonto/Kundenkonten (gesperrte nicht). Jeder bekommt die E-Mail einzeln –
+niemand sieht die Adressen der anderen. Sie sieht aus wie die automatischen E-Mails von OneClick; Gruß und Firmenname kommen automatisch dazu.</p>
+{% if not mail_bereit %}<div class="meldung">Der E-Mail-Versand ist noch nicht eingerichtet. Trag ihn zuerst unter
+<a href="{{ url_for('einstellungen') }}">Einstellungen → E-Mail-Versand</a> ein.</div>{% endif %}
+{% if lauf.start %}<div class="rm-stand" id="stand" data-laeuft="{{ 1 if lauf.laeuft else 0 }}">
+<div class="rm-stand-kopf"><b id="rm-titel">{% if lauf.laeuft %}Wird verschickt …{% elif lauf.abgebrochen %}Abgebrochen{% else %}Fertig verschickt{% endif %}</b>
+<span class="leise">„{{ lauf.betreff }}“</span></div>
+<div class="rm-balken"><i id="rm-balken" style="width:{{ (100 * ((lauf.gesendet or 0) + (lauf.anzahl_fehler or 0)) / (lauf.gesamt or 1))|round|int }}%"></i></div>
+<p class="leise" id="rm-zahl"><b>{{ lauf.gesendet or 0 }}</b> von {{ lauf.gesamt }} verschickt{% if lauf.anzahl_fehler %} · {{ lauf.anzahl_fehler }} nicht zustellbar{% endif %}</p>
+<ul class="rm-fehler" id="rm-fehler">{% for x in lauf.fehler or [] %}<li>{{ x }}</li>{% endfor %}</ul>
+{% if lauf.abgebrochen %}<p class="leise">Die ersten E-Mails gingen nicht raus – bitte unter Einstellungen den E-Mail-Versand prüfen (Testmail).</p>{% endif %}
+</div>{% endif %}
+</div>
+
+<form method="post" class="rm-raster" id="rm-form" autocomplete="off">
+<input type="hidden" name="csrf" value="{{ session.csrf }}">
+<div class="karte rm-links"><h2>E-Mail schreiben</h2>
+<div class="rm-vorlagen"><span class="leise">Vorlage:</span>
+<button type="button" class="btn grau klein" data-vorlage="support_aus">Support fällt heute aus</button>
+<button type="button" class="btn grau klein" data-vorlage="support_da">Support wieder da</button>
+<button type="button" class="btn grau klein" data-vorlage="wartung">Wartung</button></div>
+<label class="feld" for="rm-betreff">Betreff *</label>
+<input type="text" id="rm-betreff" name="betreff" value="{{ f.betreff }}" maxlength="150" placeholder="z. B. Support heute nicht erreichbar">
+<label class="feld" for="rm-titel-feld">Überschrift in der E-Mail <span class="leise">(leer = Betreff)</span></label>
+<input type="text" id="rm-titel-feld" name="titel" value="{{ f.titel }}" maxlength="150" placeholder="z. B. Heute kein Support">
+<label class="feld" for="rm-text">Text * <span class="leise">(Leerzeile = neuer Absatz)</span></label>
+<textarea id="rm-text" name="text" rows="10" maxlength="5000" placeholder="Hallo, …">{{ f.text }}</textarea>
+<label class="feld" for="rm-box">Hervorgehobener Hinweis <span class="leise">(optional, steht im Kasten)</span></label>
+<input type="text" id="rm-box" name="box" value="{{ f.box }}" maxlength="200" placeholder="z. B. Support am Freitag geschlossen">
+<input type="text" name="box_unter" value="{{ f.box_unter }}" maxlength="200" placeholder="Zeile darunter (optional), z. B. Ab morgen sind wir wieder da." aria-label="Zeile unter dem Hinweis">
+<p class="leise" style="font-size:12.5px;margin:4px 0 0">Nur für Infos rund um OneClick (z. B. Support, Wartung, Änderungen). Für Werbung brauchst du die Einwilligung der Kunden.</p>
+
+<h2 style="margin-top:22px">1. Testmail an dich</h2>
+<div class="rm-zeile"><input type="email" name="test_an" value="{{ test_an }}" maxlength="254" placeholder="deine@adresse.de" aria-label="Testmail an">
+<button class="btn grau" name="aktion" value="test">Testmail senden</button></div>
+
+<h2 style="margin-top:22px">2. An alle senden</h2>
+<label class="rm-check"><input type="checkbox" name="bestaetigt" value="1"> <span>Ja, diese E-Mail soll an alle <b>{{ anzahl }}</b> Kunden gehen.</span></label>
+<button class="btn" name="aktion" value="senden" id="rm-senden" {{ 'disabled' if lauf.laeuft or not anzahl }}
+  onclick="return confirm('Rundmail jetzt an alle {{ anzahl }} Kunden schicken? Das lässt sich nicht zurückholen.')">An alle {{ anzahl }} Kunden senden</button>
+</div>
+<div class="karte rm-rechts"><h2>Vorschau</h2>
+<p class="leise" style="margin-top:-6px;font-size:13px">So sieht die E-Mail beim Kunden aus (aktualisiert sich beim Schreiben).</p>
+<iframe id="rm-vorschau" title="Vorschau der E-Mail" sandbox></iframe></div>
+</form>
+
+{% if verlauf %}<div class="karte"><h2>Zuletzt verschickt</h2><div class="tabelle"><table><tr><th>Datum</th><th>Betreff</th><th>Verschickt</th><th>Nicht zustellbar</th></tr>
+{% for v in verlauf %}<tr><td>{{ (v.start or '')[8:10] }}.{{ (v.start or '')[5:7] }}.{{ (v.start or '')[:4] }} {{ (v.start or '')[11:16] }}</td><td>{{ v.betreff }}</td>
+<td>{{ v.gesendet }} von {{ v.gesamt }}{% if v.abgebrochen %} <span class="status s-ABGELEHNT">abgebrochen</span>{% endif %}</td><td>{{ v.anzahl_fehler or 0 }}</td></tr>{% endfor %}</table></div></div>{% endif %}
+
+<style>
+.rm-raster{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:22px;align-items:start}
+.rm-raster>.karte{margin-bottom:22px}
+.rm-rechts{position:sticky;top:16px}
+#rm-vorschau{display:block;width:100%;height:clamp(520px,72vh,820px);border:1px solid var(--m-linie,#2a2a2f);border-radius:4px;background:#efeeeb}
+.rm-vorlagen{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 16px}
+.rm-zeile{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.rm-zeile input{flex:1;min-width:200px;margin:0!important}
+.rm-check{display:flex;gap:10px;align-items:flex-start;margin:0 0 12px;cursor:pointer}.rm-check input{margin-top:2px;flex:none}
+.rm-stand{margin-top:16px;padding:14px 16px;border:1px solid var(--m-linie,#2a2a2f);border-left:2px solid var(--m-rot,#e3231b);border-radius:4px}
+.rm-stand-kopf{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;margin-bottom:10px}
+.rm-balken{height:4px;background:var(--m-linie,#2a2a2f);overflow:hidden}.rm-balken i{display:block;height:100%;background:var(--m-rot,#e3231b);transition:width .4s}
+#rm-zahl{margin:8px 0 0}.rm-fehler{margin:6px 0 0;padding-left:18px;font-size:12.5px;color:#ff6a5f}.rm-fehler:empty{display:none}
+@media (max-width:1100px){.rm-raster{grid-template-columns:minmax(0,1fr)}.rm-rechts{position:static}#rm-vorschau{height:560px}}
+</style>
+<script>
+(function(){
+  var form=document.getElementById('rm-form'), rahmen=document.getElementById('rm-vorschau'), warte=null;
+  var heute={{ heute|tojson }};
+  var vorlagen={
+    support_aus:{betreff:'Support heute nicht erreichbar', titel:'Heute kein Support', box:'Support am '+heute+' nicht erreichbar',
+      box_unter:'Ab morgen sind wir wieder wie gewohnt für dich da.',
+      text:`Hallo,
+
+heute ist unser Support leider nicht erreichbar. Tickets und Nachrichten, die heute eingehen, beantworten wir ab morgen so schnell wie möglich.
+
+OneClick Solutions läuft ganz normal weiter: Files aus dem Archiv kannst du wie gewohnt laden, bezahlen und sofort herunterladen.
+
+Danke für dein Verständnis!`},
+    support_da:{betreff:'Support wieder erreichbar', titel:'Wir sind wieder da', box:'Support wieder erreichbar', box_unter:'',
+      text:`Hallo,
+
+unser Support ist ab sofort wieder für dich da. Offene Tickets beantworten wir jetzt der Reihe nach.
+
+Danke für deine Geduld!`},
+    wartung:{betreff:'Kurze Wartung bei OneClick Solutions', titel:'Kurze Wartung', box:'Wartung am '+heute, box_unter:'Uhrzeit: von … bis … Uhr',
+      text:`Hallo,
+
+wir machen OneClick Solutions noch besser und führen dafür eine kurze Wartung durch. In dieser Zeit ist die Seite kurz nicht erreichbar.
+
+Danach geht alles wie gewohnt weiter – deine Aufträge und Tickets bleiben natürlich erhalten.
+
+Danke für dein Verständnis!`}
+  };
+  function vorschau(){
+    var d=new FormData(form); d.set('aktion','vorschau');
+    fetch(form.action||location.pathname,{method:'POST',body:d,credentials:'same-origin'}).then(function(r){return r.ok?r.text():''})
+      .then(function(h){if(h)rahmen.srcdoc=h;}).catch(function(){});
+  }
+  function spaeter(){clearTimeout(warte);warte=setTimeout(vorschau,350);}
+  form.addEventListener('input',spaeter);
+  document.querySelectorAll('[data-vorlage]').forEach(function(k){k.addEventListener('click',function(){
+    var v=vorlagen[k.dataset.vorlage];
+    if((form.betreff.value||form.text.value)&&!confirm('Vorlage einsetzen? Dein bisheriger Text wird ersetzt.'))return;
+    ['betreff','titel','text','box','box_unter'].forEach(function(n){form[n].value=v[n];}); vorschau();});});
+  vorschau();
+  // Fortschritt beim Verschicken
+  var stand=document.getElementById('stand');
+  if(stand&&stand.dataset.laeuft==='1'){(function abfragen(){fetch('{{ url_for('admin_rundmail_stand') }}',{cache:'no-store',credentials:'same-origin'})
+    .then(function(r){return r.json()}).then(function(s){
+      var fertig=(s.gesendet||0)+(s.anzahl_fehler||0);
+      document.getElementById('rm-balken').style.width=Math.round(100*fertig/(s.gesamt||1))+'%';
+      document.getElementById('rm-zahl').innerHTML='<b>'+(s.gesendet||0)+'</b> von '+s.gesamt+' verschickt'+(s.anzahl_fehler?' · '+s.anzahl_fehler+' nicht zustellbar':'');
+      var ul=document.getElementById('rm-fehler'); ul.innerHTML=''; (s.fehler||[]).forEach(function(x){var li=document.createElement('li');li.textContent=x;ul.appendChild(li);});
+      if(s.laeuft) setTimeout(abfragen,1500); else location.reload();
+    }).catch(function(){setTimeout(abfragen,3000);});})();}
+})();
+</script>
+{% endblock %}
+""",
 
 "tickets.html": """{% extends "basis.html" %}{% block inhalt %}
 <div class="karte"><h1>Support-Tickets</h1>

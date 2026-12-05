@@ -496,6 +496,60 @@ class WebTests(Basis):
         self.assertEqual(self.auftrag(aid3)["ecu"], "?")
         self.assertEqual({p.name: p.read_bytes() for p in (oneclick.ARCHIV / "winols-ford").iterdir()}, vorher)   # Archiv unveraendert
 
+    def test_rundmail_an_alle_kunden(self):
+        """Admin schreibt allen Kunden eine E-Mail (z. B. Support faellt aus): jeder einzeln, gesperrte nicht, doppelte einmal."""
+        A.json_speichern(A.KUNDEN_DATEI, {
+            "k1": {"name": "anna@example.com", "seit": "2026-01-01T10:00:00"},
+            "k2": {"name": "ben@example.com", "seit": "2026-01-02T10:00:00"},
+            "k3": {"name": "Ben@Example.com", "seit": "2026-01-03T10:00:00"},
+            "k4": {"name": "gesperrt@example.com", "gesperrt": True},
+            "k5": {"name": "keine-adresse"}})
+        gesendet = []
+        alt_senden, alt_pause = A.mail_senden, A.RUNDMAIL_PAUSE
+        A.mail_senden = lambda an, betreff, text, **g: gesendet.append((an, betreff, text, g))
+        A.RUNDMAIL_PAUSE = 0
+        self.addCleanup(setattr, A, "mail_senden", alt_senden)
+        self.addCleanup(setattr, A, "RUNDMAIL_PAUSE", alt_pause)
+        A.rundmail_lauf.clear()
+        A.rundmail_lauf["laeuft"] = False
+        A.speichere_config({"smtp_host": "smtp.example.com", "smtp_absender": "info@example.com"})
+        a = self.admin()
+        seite = html.unescape(a.get("/admin/rundmail").text)
+        self.assertIn("Geht an <b>2</b> Kundenkonto", seite)
+        self.assertIn("Support fällt heute aus", seite)                     # Vorlage
+        self.assertIn("Rundmail", html.unescape(a.get("/admin").text))      # im Menue
+        felder = {"csrf": a.csrf, "betreff": "Support heute nicht erreichbar", "titel": "Heute kein Support",
+                  "text": "Hallo,\n\nheute kein Support.\n\n<script>alert(1)</script>", "box": "Support geschlossen",
+                  "box_unter": "Ab morgen wieder da"}
+        v = a.post("/admin/rundmail", data={**felder, "aktion": "vorschau"}).text   # Vorschau im Design der E-Mails
+        for text in ("Heute kein Support", "Support geschlossen", "Ab morgen wieder da", "weil du ein Kundenkonto", "/bilder/mail-logo.png"):
+            self.assertIn(text, html.unescape(v))
+        self.assertNotIn("<script>alert", v)
+        a.post("/admin/rundmail", data={**felder, "aktion": "test", "test_an": "chef@example.com"})
+        self.assertEqual([x[:2] for x in gesendet], [("chef@example.com", "[Test] Support heute nicht erreichbar")])
+        gesendet.clear()
+        r = a.post("/admin/rundmail", data={**felder, "aktion": "senden"}, follow_redirects=True)   # ohne Haekchen: nichts
+        self.assertIn("Häkchen", html.unescape(r.text))
+        self.assertEqual(gesendet, [])
+        r = a.post("/admin/rundmail", data={**felder, "aktion": "senden", "bestaetigt": "1"})
+        self.assertEqual(r.status_code, 302)
+        for _ in range(250):
+            if not A.rundmail_lauf.get("laeuft"):
+                break
+            time.sleep(0.02)
+        self.assertEqual(sorted(x[0] for x in gesendet), ["anna@example.com", "ben@example.com"])   # jede Adresse einzeln
+        self.assertTrue(all(x[3]["box"] == "Support geschlossen" and "Kundenkonto" in x[3]["hinweis"] for x in gesendet))
+        letzte = A.lade_config()["rundmail_verlauf"][-1]
+        self.assertEqual((letzte["betreff"], letzte["gesendet"], letzte["gesamt"]), ("Support heute nicht erreichbar", 2, 2))
+        self.assertIn("Zuletzt verschickt", a.get("/admin/rundmail").text)
+        self.assertEqual(a.get("/admin/rundmail/stand").json["gesendet"], 2)
+        # Pflichtfelder, ohne Anmeldung, ohne CSRF
+        r = a.post("/admin/rundmail", data={"csrf": a.csrf, "aktion": "senden", "bestaetigt": "1"}, follow_redirects=True)
+        self.assertIn("Betreff und Text", html.unescape(r.text))
+        self.assertEqual(A.app.test_client().get("/admin/rundmail").status_code, 302)
+        self.assertEqual(a.post("/admin/rundmail", data={**felder, "aktion": "senden", "bestaetigt": "1", "csrf": "x"}).status_code, 400)
+        self.assertEqual(len(gesendet), 2)
+
     def test_archiv_original_pruefen(self):
         """Im Archiv neben dem Steuergeraet: Original herunterladen und Kennungen ansehen - nur lesen, nichts aendern."""
         e98 = zufall(GROESSE, 98)
@@ -1062,6 +1116,15 @@ class WebTests(Basis):
         boese = next(p for p in gesendet[1].walk() if p.get_content_type() == "text/html").get_content()
         self.assertNotIn("<script>", boese)
         self.assertNotIn("<i>a.bin</i>", boese)
+        # Rundmail: eigene Fusszeile in Text- und HTML-Fassung, Empfaenger nur der eine Kunde
+        A.mail_senden("kunde@example.com", "Support heute zu", "Hallo,\n\nheute kein Support.", box="Support geschlossen",
+                      hinweis="Du bekommst diese E-Mail, weil du ein Kundenkonto hast.")
+        rund = gesendet[2]
+        self.assertEqual(rund["To"], "kunde@example.com")
+        for teil in ("text/plain", "text/html"):
+            inhalt = next(p for p in rund.walk() if p.get_content_type() == teil).get_content()
+            self.assertIn("weil du ein Kundenkonto hast", inhalt)
+            self.assertNotIn("Diese E-Mail wurde automatisch", inhalt)
 
     def test_mail_einstellungen(self):
         a = self.admin()
