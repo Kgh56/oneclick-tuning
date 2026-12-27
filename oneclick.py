@@ -60,6 +60,9 @@ STANDARD_OPTIONEN = {
 # Rueckruesten: Kunde laedt ein getuntes File hoch und bekommt das Original zurueck
 ORIGINAL = "original"
 ORIGINAL_NAME = "Original (Rückrüsten)"
+# Map Pack fuer WinOLS (.json mit den Kennfeld-Beschreibungen) - nur auf Anfrage und nur fuer Autos, nie aus dem Archiv
+MAPPACK = "mappack"
+MAPPACK_NAME = "Map Pack (WinOLS)"
 INDEX_VERSION = 8   # 8: Continental-Nummern (conti_nr) im Index
 MAX_ABWEICHUNG = 0.05   # Rueckruesten ueber Softwarenummer: hoechstens 5 % der Bytes duerfen abweichen
 
@@ -427,12 +430,16 @@ def original_name() -> str:
     return namen_aenderungen().get(ORIGINAL) or ORIGINAL_NAME
 
 
+def mappack_name() -> str:
+    return namen_aenderungen().get(MAPPACK) or MAPPACK_NAME
+
+
 def namen_speichern(neu: dict) -> int:
     """Anzeigenamen aendern: {schluessel: neuer name}. Leer = Standardname (bei festen Loesungen).
     Rueckgabe: Anzahl geaenderter Namen. Wirft ValueError bei ungueltigen Namen."""
     eigene, aenderungen = eigene_optionen(), namen_aenderungen()
-    standard = {**STANDARD_OPTIONEN, ORIGINAL: ORIGINAL_NAME}
-    vorher = {**optionen(), ORIGINAL: original_name()}
+    standard = {**STANDARD_OPTIONEN, ORIGINAL: ORIGINAL_NAME, MAPPACK: MAPPACK_NAME}
+    vorher = {**optionen(), ORIGINAL: original_name(), MAPPACK: mappack_name()}
     ergebnis = dict(vorher)
     for key, name in neu.items():
         if key not in vorher:
@@ -476,7 +483,7 @@ def option_anlegen(name: str) -> str:
     if abgas_abschaltung(name):
         raise ValueError("Lösungen, die die Abgasreinigung abschalten (DPF, AGR, AdBlue/SCR, Kat, Lambda …), "
                          "werden nicht unterstützt.")
-    if key in ("ori", ORIGINAL) or MUSTER_ORI.search(key) or key in alle_optionen():
+    if key in ("ori", ORIGINAL, MAPPACK) or MUSTER_ORI.search(key) or key in alle_optionen():
         raise ValueError(f"„{name}“ gibt es schon oder der Name ist nicht erlaubt.")
     eigene = eigene_optionen()
     eigene[key] = name
@@ -517,7 +524,7 @@ def loesung_aus_name(name: str):
 
 def reihen_index(key: str) -> float:
     """Sortierung fuer Angebote: Kombinationen direkt hinter ihrer ersten Loesung, Original ans Ende."""
-    reihenfolge = [*alle_optionen(), ORIGINAL]
+    reihenfolge = [*alle_optionen(), ORIGINAL, MAPPACK]
     erste = key.split("+")[0]
     return (reihenfolge.index(erste) if erste in reihenfolge else len(reihenfolge)) + (0.5 if "+" in key else 0)
 

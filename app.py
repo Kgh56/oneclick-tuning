@@ -80,7 +80,8 @@ class OptionNamen(dict):
 
 
 def option_namen() -> OptionNamen:
-    return OptionNamen({**oneclick.alle_optionen(), oneclick.ORIGINAL: oneclick.original_name()})
+    return OptionNamen({**oneclick.alle_optionen(), oneclick.ORIGINAL: oneclick.original_name(),
+                        oneclick.MAPPACK: oneclick.mappack_name()})
 
 
 # ENTWURF: hochgeladen, Kunde waehlt noch die Option; danach entscheidet der Admin
@@ -202,6 +203,19 @@ def entscheide(aid: str, freigeben: bool, grund: str = "", wer: str = "", preis:
     telegram_aktualisieren(auftrag)
     entscheidung_mailen(auftrag)
     return "Freigegeben." if freigeben else "Abgelehnt."
+
+
+def annahme_mailen(a: dict):
+    """Kunde per E-Mail informieren, dass wir seine Anfrage angenommen haben und das File jetzt erstellen."""
+    if not a.get("konto"):
+        return
+    datei, loesung = a.get("datei", "dein File"), option_namen()[a["option"]]
+    preis = f" · {euro(a['preis'])}" if zahlung_aktiv() and a.get("preis") else ""
+    mail_im_hintergrund(a["konto"], f"Anfrage angenommen: {datei}",
+                        f"Hallo,\n\nwir haben dein File „{datei}“ geprüft und deine Anfrage ({loesung}) angenommen. "
+                        f"Wir erstellen es jetzt für dich – sobald es fertig ist, bekommst du eine E-Mail und kannst es auf "
+                        f"{kunden_adresse()} → „Meine Aufträge“ herunterladen.",
+                        titel="Anfrage angenommen ✓", box=datei, box_unter=loesung + preis)
 
 
 def entscheidung_mailen(a: dict):
@@ -1189,7 +1203,11 @@ def ecu_text(a: dict) -> str:
     return a.get("ecu") or "?"
 
 
-def anfrage_abschicken(aid: str, fahrzeug: dict, wunsch: list, nachricht: str, kontakt: str, ecu_kunde: str = "") -> dict:
+ALLEIN_ANFRAGEN = (oneclick.ORIGINAL, oneclick.MAPPACK)   # gibt es nur allein, nicht zusammen mit Tuning-Loesungen
+
+
+def anfrage_abschicken(aid: str, fahrzeug: dict, wunsch: list, nachricht: str, kontakt: str, ecu_kunde: str = "",
+                       pkw: bool = False) -> dict:
     """Ticket: Kunde bittet um ein File, das es im Archiv noch nicht gibt. Das Original liegt schon auf
     dem Server (vom Pruefen). Der Admin laedt spaeter das fertige File hoch oder lehnt ab."""
     fz = {}
@@ -1198,18 +1216,23 @@ def anfrage_abschicken(aid: str, fahrzeug: dict, wunsch: list, nachricht: str, k
         if pflicht and not wert:
             raise Abgelehnt(f"Bitte „{titel}“ angeben.")
         fz[feld] = wert
-    erlaubt = [*oneclick.optionen(), oneclick.ORIGINAL]   # auch das Original (Rueckruesten / Back 2 Stock)
+    erlaubt = [*oneclick.optionen(), *ALLEIN_ANFRAGEN]   # auch Original (Back 2 Stock) und Map Pack
     wunsch = [o for o in erlaubt if o in wunsch]   # Reihenfolge wie im Archiv, nur bekannte Loesungen
     if not wunsch:
         raise Abgelehnt("Bitte mindestens eine gewünschte Lösung auswählen.")
-    if oneclick.ORIGINAL in wunsch and len(wunsch) > 1:
-        raise Abgelehnt(f"„{option_namen()[oneclick.ORIGINAL]}“ bitte allein anfragen – zusammen mit Tuning-Lösungen geht es nicht.")
+    for allein in ALLEIN_ANFRAGEN:
+        if allein in wunsch and len(wunsch) > 1:
+            raise Abgelehnt(f"„{option_namen()[allein]}“ bitte allein anfragen – zusammen mit Tuning-Lösungen geht es nicht.")
+    if oneclick.MAPPACK in wunsch and pkw is not True:
+        raise Abgelehnt("Map Packs gibt es nur für Autos (PKW). Bitte bestätige, dass dein Fahrzeug ein Auto ist.")
     with sperre:
         auftrag = finde_auftrag(aid)
         if auftrag is None:
             raise Abgelehnt("Das File ist nicht mehr auf dem Server. Bitte nochmal hochladen.")
         if auftrag["status"] != "ENTWURF":
             return auftrag   # schon abgeschickt (z. B. Doppelklick)
+        if oneclick.MAPPACK in wunsch and oneclick.ORIGINAL in (auftrag.get("angebot") or {}):
+            raise Abgelehnt("Für ein Map Pack nur das Original-File hochladen – dieses File ist schon getunt. Bitte lade das unveränderte Original hoch.")   # als getuntes File im Archiv erkannt
         if zu_viele("anfrage", 10, 3600):
             raise Abgelehnt("Zu viele Anfragen in kurzer Zeit. Bitte später nochmal versuchen.")
         merken("anfrage")
@@ -1218,6 +1241,8 @@ def anfrage_abschicken(aid: str, fahrzeug: dict, wunsch: list, nachricht: str, k
             rest.unlink()
         if auftrag.get("ecu") in (None, "", "?") and ecu_kunde_pruefen(ecu_kunde):
             auftrag["ecu_kunde"] = ecu_kunde_pruefen(ecu_kunde)
+        if oneclick.MAPPACK in wunsch:
+            auftrag["fahrzeugart"] = "PKW"   # vom Kunden bestaetigt
         auftrag.update(typ="anfrage", option="+".join(wunsch), status="WARTET", art="anfrage", quelle="",
                        preis=preis_von(wunsch),
                        fahrzeug=fz, nachricht=str(nachricht or "").strip()[:1000],
@@ -1294,10 +1319,15 @@ def zahlung_aktiv() -> bool:
     return bool(lade_config().get("stripe_key"))
 
 
+MAPPACK_PREIS = 1750   # Map Pack: fuer alle derselbe Preis (17,50 EUR), unter Preise aenderbar
+
+
 def preise() -> dict:
     """Feste Preise pro Loesung in Cent (Admin -> Archiv -> Lösungen)."""
     roh = lade_config().get("preise") or {}
-    return {k: v for k, v in roh.items() if isinstance(v, int) and v > 0}
+    p = {k: v for k, v in roh.items() if isinstance(v, int) and v > 0}
+    p.setdefault(oneclick.MAPPACK, MAPPACK_PREIS)
+    return p
 
 
 def preis_von(optionen) -> int:
@@ -1937,6 +1967,7 @@ def api_auftrag(a: dict) -> dict:
         "preis": a.get("preis", 0) if zahlung_aktiv() else 0,
         "preis_text": euro(a["preis"]) if zahlung_aktiv() and a.get("preis") else "",
         "zahlung": "bezahlt" if a.get("bezahlt") else "offen" if zahlung_offen(a) else None,
+        "angenommen": bool(a.get("angenommen")) and a["status"] == "WARTET",
     }
 
 
@@ -2021,7 +2052,8 @@ def api_info():
     namen = option_namen()
     return jsonify(firma=PROGRAMM_NAME, api=1, ui=str(KUNDENSEITE.stat().st_mtime_ns),
                    original=oneclick.ORIGINAL,
-                   optionen=[{"key": o, "name": namen[o]} for o in [*oneclick.optionen(), oneclick.ORIGINAL]],   # fuer Anfragen
+                   optionen=[{"key": o, "name": namen[o]} for o in [*oneclick.optionen(), oneclick.ORIGINAL, oneclick.MAPPACK]],   # fuer Anfragen
+                   mappack=oneclick.MAPPACK,
                    fahrzeug_felder=[{"key": f, "name": n, "pflicht": p} for f, n, p in FAHRZEUG_FELDER],
                    zahlung_aktiv=zahlung_aktiv(), preise=preise() if zahlung_aktiv() else {},
                    support_whatsapp=lade_config().get("support_whatsapp", STANDARD_WHATSAPP))
@@ -2033,8 +2065,9 @@ def api_preise():
     "stand" aendert sich, sobald der Admin einen Preis oder Namen aendert."""
     namen, p = option_namen(), preise()
     zahlung = zahlung_aktiv()
-    liste = [{"key": k, "name": namen[k], "preis": p.get(k, 0) if zahlung else 0, "original": k == oneclick.ORIGINAL}
-             for k in [*oneclick.optionen(), oneclick.ORIGINAL]]
+    liste = [{"key": k, "name": namen[k], "preis": p.get(k, 0) if zahlung else 0, "original": k == oneclick.ORIGINAL,
+              "mappack": k == oneclick.MAPPACK}
+             for k in [*oneclick.optionen(), oneclick.ORIGINAL, oneclick.MAPPACK]]
     stand = hashlib.sha1(json.dumps([liste, zahlung], sort_keys=True).encode()).hexdigest()[:12]
     antwort = jsonify(liste=liste, zahlung_aktiv=zahlung, stand=stand)
     antwort.headers["Cache-Control"] = "no-store"
@@ -2080,7 +2113,7 @@ def api_anfrage(aid):
     wunsch = [str(o) for o in daten.get("wunsch")] if isinstance(daten.get("wunsch"), list) else []
     try:
         auftrag = anfrage_abschicken(aid, fahrzeug, wunsch, str(daten.get("nachricht") or ""),
-                                     str(daten.get("kontakt") or ""), str(daten.get("ecu") or ""))
+                                     str(daten.get("kontakt") or ""), str(daten.get("ecu") or ""), pkw=daten.get("pkw") is True)
     except Abgelehnt as e:
         return jsonify(fehler=str(e)), 422
     return jsonify(api_auftrag(auftrag))
@@ -2223,7 +2256,9 @@ def download(aid):
         auftrag = stripe_pruefen(auftrag)
         if zahlung_offen(auftrag):
             return jsonify(fehler="Bitte zuerst bezahlen – danach kannst du das File herunterladen."), 402
-    return send_file(AUFTRAEGE / aid / "ergebnis.bin", as_attachment=True, download_name=download_dateiname(auftrag))
+    # immer als Datei ausliefern - auch das Map Pack (.json), sonst liest die Kundenseite es als Antwort statt als Download
+    return send_file(AUFTRAEGE / aid / "ergebnis.bin", as_attachment=True, download_name=download_dateiname(auftrag),
+                     mimetype="application/octet-stream")
 
 
 DOWNLOAD_PRAEFIX = "GH-MAPPING"   # steht vor jedem File, das Kunden herunterladen
@@ -2233,6 +2268,8 @@ def download_dateiname(auftrag: dict) -> str:
     """z. B. GH-MAPPING_Golf7_ORI_stage1.bin - Name des Kunden-Originals, davor die Firma, dahinter die Loesung.
     Laedt ein Kunde ein File von uns wieder hoch (z. B. fuers Original), kommt die Firma nicht doppelt davor."""
     stamm = re.sub(rf"^(?:{re.escape(DOWNLOAD_PRAEFIX)}[ _-]*)+", "", Path(auftrag["datei"]).stem, flags=re.I) or "file"
+    if auftrag.get("option") == oneclick.MAPPACK:
+        return f"{DOWNLOAD_PRAEFIX}_{stamm}_MapPack.json"
     return f"{DOWNLOAD_PRAEFIX}_{stamm}_{auftrag['option']}.bin"
 
 
@@ -2727,6 +2764,39 @@ def admin_entscheiden(aid):
     return redirect(zurueck)
 
 
+@app.route("/admin/auftrag/<aid>/annehmen", methods=["POST"])
+@admin_noetig
+def anfrage_annehmen(aid):
+    """Anfrage (z. B. Map Pack) nach dem Ansehen des Files annehmen - der Kunde bekommt Bescheid.
+    Danach laedt der Admin das fertige File hoch (oder lehnt doch noch ab)."""
+    with sperre:
+        auftrag = lade_auftrag(aid)
+        if auftrag.get("typ") != "anfrage" or auftrag["status"] != "WARTET":
+            flash(f"Auftrag ist schon {STATUS_TEXT[auftrag['status']].lower()}.")
+            return redirect(url_for("auftrag_ansicht", aid=aid))
+        if auftrag.get("angenommen"):
+            flash("Die Anfrage ist schon angenommen.")
+            return redirect(url_for("auftrag_ansicht", aid=aid))
+        auftrag["angenommen"] = datetime.now().isoformat(timespec="seconds")
+        auftrag["angenommen_von"] = session["benutzer"]
+        speichere_auftrag(auftrag)
+    annahme_mailen(auftrag)
+    flash("Anfrage angenommen – der Kunde bekommt Bescheid. Lade jetzt das fertige Map Pack hoch."
+          if auftrag.get("option") == oneclick.MAPPACK else "Anfrage angenommen – der Kunde bekommt Bescheid.")
+    return redirect(url_for("auftrag_ansicht", aid=aid))
+
+
+@app.route("/admin/auftrag/<aid>/kennungen")
+@admin_noetig
+def auftrag_kennungen(aid):
+    """Kennungen im File des Kunden ansehen (Steuergeraet, Hardware-, Softwarenummer) - nur lesen."""
+    a = lade_auftrag(aid)
+    daten = (AUFTRAEGE / aid / "ori.bin").read_bytes()
+    wichtig, weitere = kennungen_lesen(daten)
+    return render_template("kennungen.html", titel=f"Kennungen: {a['datei']}", e=None, a=a, wichtig=wichtig, weitere=weitere,
+                           groesse=len(daten))
+
+
 @app.route("/admin/auftrag/<aid>/fertig", methods=["POST"])
 @admin_noetig
 def fertig_hochladen(aid):
@@ -2743,7 +2813,20 @@ def fertig_hochladen(aid):
         return redirect(url_for("auftrag_ansicht", aid=aid))
     daten = datei.read()
     ori = (AUFTRAEGE / aid / "ori.bin").read_bytes()
-    if len(daten) != len(ori):
+    mappack = lade_auftrag(aid).get("option") == oneclick.MAPPACK
+    if mappack and not lade_auftrag(aid).get("angenommen"):
+        flash("Bitte sieh dir das File zuerst an und nimm die Anfrage an – danach kannst du das Map Pack hochladen.")
+        return redirect(url_for("auftrag_ansicht", aid=aid))
+    if mappack:   # Map Pack: WinOLS-Export als .json statt eines Steuergeraete-Files, immer zum festen Preis
+        preis = None
+        try:
+            if not datei.filename.lower().endswith(".json"):
+                raise ValueError
+            json.loads(daten.decode("utf-8-sig"))
+        except ValueError:
+            flash("Bitte das Map Pack als .json-Datei hochladen (aus WinOLS exportiert).")
+            return redirect(url_for("auftrag_ansicht", aid=aid))
+    elif len(daten) != len(ori):
         flash("Die fertige Datei hat eine andere Größe als das Original.")
         return redirect(url_for("auftrag_ansicht", aid=aid))
 
@@ -2757,7 +2840,7 @@ def fertig_hochladen(aid):
         speichere_auftrag(auftrag)
     meldung = entscheide(aid, True, wer=session["benutzer"], preis=preis)
 
-    name = request.form.get("archiv_name", "").strip()
+    name = "" if mappack else request.form.get("archiv_name", "").strip()   # Map Packs kommen nie ins Archiv
     if name:
         try:
             if "+" in auftrag["option"]:
@@ -3429,7 +3512,8 @@ def admin_archiv():
     return render_template("archiv.html", eintraege=eintraege, doppelt=doppelt, preise=preise(),
                            zahlung=zahlung_aktiv(), euro=euro,
                            eigene=oneclick.eigene_optionen(), archiv_optionen=oneclick.optionen(),
-                           standard_namen={**oneclick.STANDARD_OPTIONEN, oneclick.ORIGINAL: oneclick.ORIGINAL_NAME},
+                           standard_namen={**oneclick.STANDARD_OPTIONEN, oneclick.ORIGINAL: oneclick.ORIGINAL_NAME,
+                                           oneclick.MAPPACK: oneclick.MAPPACK_NAME},
                            entfernt=oneclick.entfernte(),
                            sicherungen=sicherungen(), neuaufbau=status)
 
@@ -3439,14 +3523,14 @@ def admin_archiv():
 def loesungen_verwalten():
     if request.form.get("aktion") == "preise":
         neu, fehler = {}, []
-        for key in [*oneclick.optionen(), oneclick.ORIGINAL]:
+        for key in [*oneclick.optionen(), oneclick.ORIGINAL, oneclick.MAPPACK]:
             wert = request.form.get(f"preis_{key}", "").strip()
             if wert:
                 try:
                     neu[key] = cent_aus(wert)
                 except ValueError as e:
                     fehler.append(f"{option_namen()[key]}: {e}")
-        namen = {key: request.form[f"name_{key}"] for key in [*oneclick.optionen(), oneclick.ORIGINAL]
+        namen = {key: request.form[f"name_{key}"] for key in [*oneclick.optionen(), oneclick.ORIGINAL, oneclick.MAPPACK]
                  if f"name_{key}" in request.form}
         if fehler:
             for f in fehler:
@@ -3729,6 +3813,12 @@ def archiv_kennungen(name):
     """Lesbare Kennungen aus dem Original (Steuergeraet, Hardware-, Softwarenummer) - zum Pruefen ohne WinOLS."""
     e = archiv_eintrag(name)
     daten = oneclick.archiv_datei(e).read_bytes()
+    wichtig, weitere = kennungen_lesen(daten)
+    return render_template("kennungen.html", titel=f"Kennungen: {name}", e=e, wichtig=wichtig, weitere=weitere, groesse=len(daten))
+
+
+def kennungen_lesen(daten: bytes) -> tuple:
+    """Lesbare Kennungen in einem File: (typische Steuergeraete-Kennungen, weitere Texte), je [(adresse, text)]."""
     gesehen, wichtig, weitere = set(), [], []
     for m in KENNUNG_TEXT.finditer(daten):
         t = m.group().decode("ascii").strip()
@@ -3738,7 +3828,7 @@ def archiv_kennungen(name):
         (wichtig if KENNUNG_WICHTIG.search(t) else weitere).append((m.start(), t))
         if len(wichtig) + len(weitere) >= 500:
             break
-    return render_template("kennungen.html", titel=f"Kennungen: {name}", e=e, wichtig=wichtig, weitere=weitere, groesse=len(daten))
+    return wichtig, weitere
 
 
 def kennung_lesbar(t: str) -> bool:
@@ -4676,7 +4766,12 @@ setTimeout(function warte(){fetch('{{ url_for('login') }}',{cache:'no-store'})
 {% endblock %}""",
 
 "kennungen.html": """{% extends "basis.html" %}{% block inhalt %}
-<div class="karte"><h1 style="overflow-wrap:anywhere">{{ e.name }}</h1>
+{% if not e %}<div class="karte"><h1 style="overflow-wrap:anywhere">{{ a.datei }}</h1>
+<p class="leise" style="margin-top:-6px">File des Kunden{% if a.option %} · {{ optionen[a.option] }}{% endif %} · {{ (groesse / 1024)|round|int }} KB ·
+erkannt: Steuergerät <b>{{ ecu_text(a) }}</b> · Software <b>{{ a.software or '?' }}</b></p>
+<div class="ecu-pruefen" style="margin:14px 0 18px"><a class="btn klein" href="{{ download_url('original', aid=a.id) }}"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>Original herunterladen</a>
+<a class="btn grau klein" href="{{ url_for('auftrag_ansicht', aid=a.id) }}">← Zurück zur Anfrage</a></div>
+{% else %}<div class="karte"><h1 style="overflow-wrap:anywhere">{{ e.name }}</h1>
 <p class="leise" style="margin-top:-6px">Original im Archiv · {{ (groesse / 1024)|round|int }} KB · erkannt: Steuergerät <b>{{ e.ecu|join(', ') or '?' }}</b>
 · Software <b>{{ (e.bosch_sw + e.vag_teilenr + (e.conti_nr or []))|join(', ') or '?' }}</b></p>
 <div class="ecu-pruefen" style="margin:14px 0 18px"><a class="btn klein" href="{{ download_url('archiv_original', name=e.name) }}"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>Original herunterladen</a>
@@ -4686,10 +4781,10 @@ setTimeout(function warte(){fetch('{{ url_for('login') }}',{cache:'no-store'})
 <input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="archiv" value="{{ e.name }}">
 <input type="text" name="ecu" value="{{ e.ecu|join(', ') if e.ecu_gemerkt else '' }}" placeholder="z. B. Delco E98" maxlength="40" list="ecu-namen" aria-label="Steuergerät zuordnen">
 <button class="btn grau klein">Speichern</button></form>
-<datalist id="ecu-namen">{% for n in ecu_namen() %}<option value="{{ n }}">{% endfor %}</datalist>
+<datalist id="ecu-namen">{% for n in ecu_namen() %}<option value="{{ n }}">{% endfor %}</datalist>{% endif %}
 <h2>Kennungen im File</h2>
 <p class="leise" style="margin-top:-6px;font-size:13.5px">Lesbare Texte aus dem Original, in denen Buchstaben und Ziffern vorkommen – hier stehen meist Steuergerät,
-Hardware- und Softwarenummer. Oben stehen typische Steuergeräte-Kennungen. Die Datei im Archiv wird dabei nicht verändert.</p>
+Hardware- und Softwarenummer. Oben stehen typische Steuergeräte-Kennungen. Die Datei wird dabei nicht verändert.</p>
 <input type="search" id="k-suche" placeholder="Suchen, z. B. EDC, MED, E98, 0281 …" style="max-width:380px">
 <h3 style="margin:18px 0 8px">Typische Steuergeräte-Kennungen</h3>
 {% if wichtig %}<div class="tabelle"><table class="kennungen"><tr><th>Adresse</th><th>Text</th></tr>
@@ -4796,20 +4891,34 @@ seine Antwort kommt hier an (und per Telegram).</p>
 {% endif %}
 
 {% if session.admin and a.typ == 'anfrage' and a.status == 'WARTET' %}
-<div class="karte"><h2>Anfrage bearbeiten</h2>
-<p class="leise" style="margin-top:-6px">1. Original herunterladen und bearbeiten · 2. Fertiges File hier hochladen –
-der Kunde bekommt es sofort automatisch auf der Seite angezeigt.</p>
-<p><a class="btn" href="{{ download_url('original', aid=a.id) }}">⬇ Original herunterladen</a></p>
+{% set mp = a.option == mappack %}
+<div class="karte"><h2>{{ 'Map-Pack-Anfrage' if mp else 'Anfrage bearbeiten' }}</h2>
+{% if mp %}<p class="leise" style="margin-top:-6px">1. File ansehen · 2. Anfrage annehmen oder ablehnen · 3. Fertiges Map Pack (.json) hochladen –
+der Kunde bekommt bei jedem Schritt Bescheid.{% if zahlung %} Preis: <b>{{ euro(a.preis) }}</b> (fester Map-Pack-Preis).{% endif %}</p>
+{% else %}<p class="leise" style="margin-top:-6px">1. Original herunterladen und bearbeiten · 2. Fertiges File hier hochladen –
+der Kunde bekommt es sofort automatisch auf der Seite angezeigt.</p>{% endif %}
+<p style="display:flex;gap:10px;flex-wrap:wrap"><a class="btn" href="{{ download_url('original', aid=a.id) }}">⬇ Original herunterladen</a>
+{% if mp %}<a class="btn grau" href="{{ url_for('auftrag_kennungen', aid=a.id) }}">🔍 File prüfen (Kennungen)</a>{% endif %}</p>
+{% if mp and not a.angenommen %}
+<form method="post" action="{{ url_for('anfrage_annehmen', aid=a.id) }}" style="margin-top:18px">
+<input type="hidden" name="csrf" value="{{ session.csrf }}">
+<p><b>Passt das File?</b> Dann nimm die Anfrage an – erst danach kannst du das Map Pack hochladen. Sonst unten ablehnen.</p>
+<button class="btn gruen">✓ Anfrage annehmen</button></form>
+{% else %}{% if mp %}<p class="leise" style="margin-top:14px">✓ Angenommen am {{ a.angenommen[8:10] }}.{{ a.angenommen[5:7] }}. um {{ a.angenommen[11:16] }} Uhr – der Kunde weiß Bescheid.</p>{% endif %}
 <form method="post" action="{{ url_for('fertig_hochladen', aid=a.id) }}" enctype="multipart/form-data" style="margin-top:18px">
 <input type="hidden" name="csrf" value="{{ session.csrf }}">
-<p><b>Fertiges File</b> (gleiche Größe wie das Original, Checksumme macht das Flash-Tool)</p>
+{% if a.option == mappack %}<p><b>Fertiges Map Pack</b> (.json, aus WinOLS exportiert) · Fahrzeug: <b>Auto (PKW)</b>, vom Kunden bestätigt ·
+nur Original-File akzeptiert</p>
+<p><input type="file" name="datei" accept=".json,application/json"></p>
+<div class="hinweis">Der Kunde bekommt es als <code>GH-MAPPING_…_MapPack.json</code>. Map Packs kommen nicht ins Archiv.</div>
+{% else %}<p><b>Fertiges File</b> (gleiche Größe wie das Original, Checksumme macht das Flash-Tool)</p>
 <p><input type="file" name="datei"></p>
 <input type="text" name="archiv_name" placeholder="Archivname, z. B. golf7_20tdi_03L906018JL (leer = nicht ins Archiv)">
 <div class="hinweis">Mit Archivname landet das Paar im Archiv – der nächste Kunde mit diesem File bekommt es dann sofort automatisch
-(nur bei einer einzelnen Lösung, nicht bei Kombinationen).</div>
-{% if zahlung %}<label class="feld" style="margin-top:12px">Preis in € (bezahlt der Kunde, bevor er herunterladen kann)</label>
+(nur bei einer einzelnen Lösung, nicht bei Kombinationen).</div>{% endif %}
+{% if zahlung and not mp %}<label class="feld" style="margin-top:12px">Preis in € (bezahlt der Kunde, bevor er herunterladen kann)</label>
 <input type="text" name="preis" inputmode="decimal" value="{{ '%.2f'|format((a.preis or 0) / 100)|replace('.', ',') }}">{% endif %}
-<button class="btn gruen" style="margin-top:10px">Hochladen &amp; an Kunden schicken</button></form>
+<button class="btn gruen" style="margin-top:10px">Hochladen &amp; an Kunden schicken</button></form>{% endif %}
 <form method="post" action="{{ url_for('admin_entscheiden', aid=a.id) }}" style="margin-top:26px">
 <input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="aktion" value="nein">
 <p><b>Oder ablehnen</b></p>
@@ -4862,7 +4971,7 @@ Diese Seite meldet neue Aufträge mit Ton. <a href="#" id="benachrichtigung">Bro
 {% if wartend %}<div class="tabelle"><table><tr><th>Datum</th><th>Kontakt</th><th>Datei</th><th>Option</th><th>ECU</th><th>Treffer</th><th></th></tr>
 {% for a in wartend %}<tr><td>{{ a.zeit[8:10] }}.{{ a.zeit[5:7] }}. {{ a.zeit[11:16] }}</td><td>{% if a.konto %}<b>{{ konto_name(a.konto) }}</b>{% if a.kunde and a.kunde != '–' %}<br><span class="leise">{{ a.kunde }}</span>{% endif %}{% else %}{{ a.kunde }}{% endif %}</td>
 <td><a href="{{ url_for('auftrag_ansicht', aid=a.id) }}">{{ a.datei }}</a></td><td>{{ optionen[a.option] }}</td>
-<td>{{ ecu_text(a) }}</td><td class="leise">{% if a.typ == 'anfrage' %}<span class="status s-WARTET">📩 Anfrage</span>
+<td>{{ ecu_text(a) }}</td><td class="leise">{% if a.typ == 'anfrage' %}<span class="status s-WARTET">📩 Anfrage</span>{% if a.angenommen %} <span class="status s-FREIGEGEBEN">✓ angenommen</span>{% endif %}
 {{ a.fahrzeug.marke }} {{ a.fahrzeug.modell }}{% else %}{{ art_text.get(a.art, a.art) }}{% endif %}</td>
 <td>{% if a.typ == 'anfrage' %}<a class="btn klein" href="{{ url_for('auftrag_ansicht', aid=a.id) }}">Bearbeiten</a>{% else %}<form method="post" action="{{ url_for('admin_entscheiden', aid=a.id) }}" class="inline">
 <input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="aktion" value="ok">
@@ -4980,6 +5089,12 @@ dann gelten diese Preise.</p>{% endif %}
 <small class="leise">Preis in €</small>
 <input type="text" name="preis_{{ original }}" inputmode="decimal" placeholder="Preis in €" value="{{ '%.2f'|format(preise[original] / 100)|replace('.', ',') if original in preise else '' }}" style="margin:0">
 {% if zahlung and original not in preise %}<span class="status s-ABGELEHNT" style="align-self:flex-start">kein Preis = kostenlos</span>{% endif %}</label>
+<label class="datei" style="cursor:default"><span>{{ optionen[mappack] }} <span class="leise" style="font-weight:400">· nur Anfrage, nur Autos, nur Original-File · Standard 17,50 €</span></span>
+<small class="leise">Name für Kunden</small>
+<input type="text" name="name_{{ mappack }}" value="{{ optionen[mappack] }}" maxlength="40" placeholder="{{ standard_namen[mappack] }}" aria-label="Name" style="margin:0">
+<small class="leise">Preis in €</small>
+<input type="text" name="preis_{{ mappack }}" inputmode="decimal" placeholder="Preis in €" value="{{ '%.2f'|format(preise[mappack] / 100)|replace('.', ',') if mappack in preise else '' }}" style="margin:0">
+{% if zahlung and mappack not in preise %}<span class="status s-ABGELEHNT" style="align-self:flex-start">kein Preis = kostenlos</span>{% endif %}</label>
 </div>
 <button class="btn">Namen und Preise speichern</button>
 <div class="hinweis">Bei mehreren Lösungen werden die Preise addiert. Files aus dem Archiv kaufen Kunden sofort; Anfragen bezahlen sie nach deiner Freigabe.
@@ -5885,6 +6000,7 @@ app.jinja_loader = DictLoader(TEMPLATES)
 @app.context_processor
 def globale():
     return {"optionen": option_namen(), "status_text": STATUS_TEXT, "art_text": ART_TEXT, "original": oneclick.ORIGINAL,
+            "mappack": oneclick.MAPPACK,
             "firma": lade_config().get("firmenname") or PROGRAMM_NAME,
             "im_programm": ist_programm(), "programm_name": PROGRAMM_NAME, "ecu_text": ecu_text, "admin_app": ist_admin_app(),
             "zu_sortieren": eingang_anzahl() if session.get("admin") else 0,

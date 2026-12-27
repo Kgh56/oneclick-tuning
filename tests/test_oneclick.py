@@ -1190,7 +1190,7 @@ class WebTests(Basis):
         # ohne Bezahlung: keine Preise, alles "auf Anfrage"
         d = c.get("/api/preise").get_json()
         self.assertTrue(d["liste"] and all(o["preis"] == 0 for o in d["liste"]))
-        self.assertEqual(d["liste"][-1]["key"], oneclick.ORIGINAL)
+        self.assertEqual([o["key"] for o in d["liste"][-2:]], [oneclick.ORIGINAL, oneclick.MAPPACK])
         A.speichere_config({"stripe_key": "sk_test_x", "preise": {"stage1": 14900}})
         d1 = c.get("/api/preise").get_json()
         self.assertEqual(next(o["preis"] for o in d1["liste"] if o["key"] == "stage1"), 14900)
@@ -1623,7 +1623,8 @@ class WebTests(Basis):
         self.assertIn("nicht mehr auf dem Server", self.anfrage("0" * 32).json["fehler"])
         info = self.kunde.get("/api/info").json
         self.assertIn({"key": "popsbangs", "name": "Pops & Bangs"}, info["optionen"])
-        self.assertEqual(info["optionen"][-1], {"key": "original", "name": "Original (Rückrüsten)"})   # Back 2 Stock anfragbar
+        self.assertEqual(info["optionen"][-2:], [{"key": "original", "name": "Original (Rückrüsten)"},   # Back 2 Stock anfragbar
+                                                 {"key": "mappack", "name": "Map Pack (WinOLS)"}])
         # Original (Rueckruesten / Back 2 Stock) anfragen - nur allein, nicht zusammen mit Tuning-Loesungen
         aid2 = self.kunde.post("/api/pruefen", data={"datei": (io.BytesIO(bytes(zufall(GROESSE, 55))), "getunt.bin")},
                                content_type="multipart/form-data").json["id"]   # nichts im Archiv -> Anfrage
@@ -1633,6 +1634,81 @@ class WebTests(Basis):
         j = self.anfrage(aid2, wunsch=["original"]).json
         self.assertEqual((j.get("option"), j.get("status")), ("original", "WARTET"), j)
         self.assertIn("Original (Rückrüsten)", html.unescape(self.admin().get(f"/auftrag/{aid2}").text))
+
+    def test_map_pack_nur_fuer_autos(self):
+        # Map Pack (WinOLS, .json): nur als Anfrage, nur allein, nur mit Bestaetigung "Auto (PKW)"
+        aid = self.hochladen(self.golf)   # auch wenn es Tuning-Files im Archiv gibt
+        self.assertNotIn("mappack", self.angebot(aid))   # nie sofort aus dem Archiv
+        r = self.anfrage(aid, wunsch=["mappack"])
+        self.assertEqual(r.status_code, 422)
+        self.assertIn("nur für Autos", r.json["fehler"])
+        self.assertEqual(self.anfrage(aid, wunsch=["mappack"], pkw="ja").status_code, 422)   # nur echtes true zaehlt
+        r = self.anfrage(aid, wunsch=["stage1", "mappack"], pkw=True)
+        self.assertIn("bitte allein anfragen", r.json["fehler"])
+        j = self.anfrage(aid, wunsch=["mappack"], pkw=True).json
+        self.assertEqual((j.get("option"), j.get("status")), ("mappack", "WARTET"), j)
+        # nur Original-Files: ein getuntes File aus dem Archiv wird abgelehnt
+        aid_t = self.kunde.post("/api/pruefen", data={"datei": (io.BytesIO(bytes(self.stage1)), "getunt.bin")},
+                                content_type="multipart/form-data").json["id"]
+        r = self.anfrage(aid_t, wunsch=["mappack"], pkw=True)
+        self.assertEqual(r.status_code, 422)
+        self.assertIn("nur das Original-File", r.json["fehler"])
+        self.assertEqual(self.auftrag(aid)["fahrzeugart"], "PKW")
+        a = self.admin()
+        mails = []
+        self.addCleanup(setattr, A, "mail_im_hintergrund", A.mail_im_hintergrund)
+        A.mail_im_hintergrund = lambda an, betreff, text, **k: mails.append((an, betreff, text))
+        # 1. File ansehen: Kennungen des Kunden-Files (nur Admin), noch kein Upload moeglich
+        seite = html.unescape(a.get(f"/auftrag/{aid}").text)
+        self.assertIn("Anfrage annehmen", seite)
+        self.assertNotIn(f"/admin/auftrag/{aid}/fertig", seite)   # Upload erst nach dem Annehmen
+        self.assertIn("Kennungen im File", a.get(f"/admin/auftrag/{aid}/kennungen").text)
+        self.assertEqual(self.kunde.get(f"/admin/auftrag/{aid}/kennungen").status_code, 302)
+        r = a.post(f"/admin/auftrag/{aid}/fertig", data={"csrf": a.csrf, "datei": (io.BytesIO(b"{}"), "x.json")},
+                   content_type="multipart/form-data", follow_redirects=True)
+        self.assertIn("zuerst an und nimm die Anfrage an", html.unescape(r.text))
+        self.assertFalse(self.kunde.get(f"/api/auftrag/{aid}").json["angenommen"])
+        # 2. annehmen -> Kunde bekommt Bescheid
+        r = a.post(f"/admin/auftrag/{aid}/annehmen", data={"csrf": a.csrf}, follow_redirects=True)
+        self.assertIn("Anfrage angenommen", html.unescape(r.text))
+        self.assertTrue(self.kunde.get(f"/api/auftrag/{aid}").json["angenommen"])
+        self.assertEqual(self.auftrag(aid)["status"], "WARTET")
+        self.assertTrue(any("Anfrage angenommen" in m[1] for m in mails), mails)
+        self.assertIn("schon angenommen", html.unescape(a.post(f"/admin/auftrag/{aid}/annehmen", data={"csrf": a.csrf},
+                                                                follow_redirects=True).text))
+        seite = html.unescape(a.get(f"/auftrag/{aid}").text)
+        formular = seite.split(f"/admin/auftrag/{aid}/fertig")[1].split("</form>")[0]
+        self.assertIn("Fertiges Map Pack", formular)
+        self.assertNotIn('name="archiv_name"', formular)
+        self.assertNotIn('name="preis"', formular)   # fester Preis
+        # nur .json mit gueltigem Inhalt
+        for name, inhalt in [("pack.bin", b'{"a": 1}'), ("pack.json", b"kein json"), ("pack.kp", bytes(GROESSE))]:
+            r = a.post(f"/admin/auftrag/{aid}/fertig", data={"csrf": a.csrf, "datei": (io.BytesIO(inhalt), name)},
+                       content_type="multipart/form-data", follow_redirects=True)
+            self.assertIn(".json-Datei hochladen", html.unescape(r.text), name)
+            self.assertEqual(self.auftrag(aid)["status"], "WARTET")
+        pack = json.dumps({"maps": [{"name": "Ladedruck Soll", "adresse": "0x1A2B0"}]}).encode()
+        anzahl_archiv = len(list(oneclick.ARCHIV.rglob("*")))
+        a.post(f"/admin/auftrag/{aid}/fertig", data={"csrf": a.csrf, "datei": (io.BytesIO(pack), "golf.json"),
+                                                     "archiv_name": "darf_nicht_ins_archiv", "preis": "1,00"},
+               content_type="multipart/form-data")
+        self.assertEqual(self.auftrag(aid)["status"], "FREIGEGEBEN")
+        self.assertEqual(self.auftrag(aid)["preis"], 1750)   # fester Preis 17,50 EUR, nicht aenderbar beim Hochladen
+        self.assertEqual(len(list(oneclick.ARCHIV.rglob("*"))), anzahl_archiv)   # Map Packs kommen nie ins Archiv
+        r = self.laden(aid)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.data, pack)
+        self.assertIn("GH-MAPPING_kunde_MapPack.json", r.headers["Content-Disposition"])
+        self.assertEqual(r.mimetype, "application/octet-stream")   # als Datei, nicht als JSON-Antwort
+        # Preise: eigener Preis fuer das Map Pack, im Reiter "Preise" sichtbar
+        liste = self.kunde.get("/api/preise").json["liste"]
+        self.assertEqual([(o["key"], o["mappack"]) for o in liste][-1], ("mappack", True))
+        self.assertEqual(A.preise()["mappack"], 1750)   # ohne Eintrag: 17,50 EUR
+        seite = a.get("/admin/archiv").text
+        self.assertIn('name="preis_mappack"', seite)
+        self.assertIn('name="name_mappack"', seite)
+        a.post("/admin/loesungen", data={"csrf": a.csrf, "aktion": "preise", "preis_mappack": "149,00", "name_mappack": "Map Pack"})
+        self.assertEqual((A.preise().get("mappack"), A.option_namen()["mappack"]), (14900, "Map Pack"))
 
     def test_ablehnen_mit_grund(self):
         aid = self.hochladen(self.golf)
@@ -2202,7 +2278,7 @@ class ZahlungTests(WebTests):
 
     def test_preise_und_ablauf(self):
         info = self.kunde.get("/api/info").json
-        self.assertEqual((info["zahlung_aktiv"], info["preise"]), (True, {"stage1": 19900, "startstopp": 4950}))
+        self.assertEqual((info["zahlung_aktiv"], info["preise"]), (True, {"stage1": 19900, "startstopp": 4950, "mappack": 1750}))
         aid = self.hochladen(self.golf)
         j = json.loads(self.bestellen(aid, "stage1", "startstopp"))
         self.assertEqual((j["preis"], j["preis_text"], j["zahlung"]), (24850, "248,50 €", None))   # wartet: noch nichts zu zahlen
