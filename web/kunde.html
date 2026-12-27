@@ -3062,7 +3062,7 @@ async function pruefen(datei) {
   scanStop();
   if (zustand.modus === "mappack") {   // Map Pack: immer als Anfrage, wir erstellen es fuer genau dieses File
     if (erg.fehler && !erg.anfrage) { log(erg.fehler, "warn"); zustand.entwurf = null; return fehler("Das hat nicht geklappt", erg.fehler); }
-    if ((erg.angebot || []).some(o => o.key === zustand.original)) {   // bei uns als getuntes File bekannt
+    if (erg.getunt) {   // nachweislich ein getuntes File aus unserem Archiv
       log("Getuntes File erkannt – für Map Packs nur Original-Files", "warn"); zustand.entwurf = null;
       return fehler("Nur Original-File", "Das ist ein getuntes File. Für ein Map Pack akzeptieren wir nur das unveränderte Original-File – bitte lade das Original hoch.");
     }

@@ -681,6 +681,78 @@ def lerne(ori: bytes, mod: bytes, name: str, option: str = "stage1") -> Path:
 
 
 # ---------------------------------------------------------------------------
+# Map Packs (WinOLS, .json) im Archiv - liegen als mappack.json neben dem Original
+# ---------------------------------------------------------------------------
+
+MAPPACK_DATEI = "mappack.json"
+
+
+def mappack_pfad(name: str) -> Path:
+    return ARCHIV / name / MAPPACK_DATEI
+
+
+def mit_mappack() -> set:
+    """Namen der Archiv-Eintraege, bei denen ein Map Pack liegt (nur lesen)."""
+    if not ARCHIV.exists():
+        return set()
+    return {p.parent.name for p in ARCHIV.glob(f"*/{MAPPACK_DATEI}") if p.is_file()}
+
+
+def identisches_original(daten: bytes):
+    """Name des Archiv-Eintrags mit genau diesem Original (oder None)."""
+    sha = hashlib.sha256(daten).hexdigest()
+    return next((e["name"] for e in lade_index()["eintraege"] if e["sha256"] == sha), None)
+
+
+def mappack_treffer(daten: bytes):
+    """Passendes Map Pack im Archiv fuer ein Kunden-Original, oder None.
+    {"name", "art": "identisch"}: genau dasselbe Original.
+    {"name", "art": "softwarenummer"}: gleiche Groesse und gleiche Softwarenummer (Bosch- oder Continental-Nummer),
+    Hardware- und Teilenummern weichen nicht ab - anderes File, der Admin prueft vor dem Schicken."""
+    vorhanden = mit_mappack()
+    if not vorhanden:
+        return None
+    info = erkenne(daten)
+    eintraege = [e for e in lade_index()["eintraege"] if e["name"] in vorhanden]
+    for e in eintraege:
+        if e["sha256"] == info["sha256"]:
+            return {"name": e["name"], "art": "identisch"}
+    kennung = "bosch_sw" if info["bosch_sw"] else "conti_nr" if info["conti_nr"] else None
+    if not kennung:
+        return None
+    for e in eintraege:
+        if e["groesse"] != len(daten) or set(e.get(kennung, [])) != set(info[kennung]):
+            continue
+        if any(info[f] and e.get(f) and set(info[f]) != set(e[f]) for f in ("bosch_sw", "bosch_hw", "vag_teilenr", "conti_nr")):
+            continue
+        return {"name": e["name"], "art": "softwarenummer"}
+    return None
+
+
+def mappack_speichern(name: str, daten: bytes, ori: bytes = None) -> Path:
+    """Map Pack beim Archiv-Eintrag ablegen. Ueberschreibt nie: liegt dort schon eins, gibt es einen Fehler.
+    Mit ori: neuen Eintrag mit diesem Original anlegen (den Namen darf es noch nicht geben)."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name or ""):
+        raise ValueError("Der Archivname darf nur Buchstaben, Ziffern, . _ - enthalten.")
+    ordner = ARCHIV / name
+    if ori is not None:
+        if ordner.exists():
+            raise ValueError(f"Im Archiv gibt es „{name}“ schon – bitte einen anderen Namen wählen.")
+        ordner.mkdir(parents=True)
+        (ordner / "ori.bin").write_bytes(ori)
+    elif not ordner.is_dir():
+        raise ValueError(f"„{name}“ gibt es im Archiv nicht.")
+    try:
+        with open(ordner / MAPPACK_DATEI, "xb") as f:   # "x": ein vorhandenes Map Pack wird nie ueberschrieben
+            f.write(daten)
+    except FileExistsError:
+        raise ValueError(f"Bei „{name}“ liegt schon ein Map Pack. Zum Ersetzen das alte erst im Archiv löschen.") from None
+    if ori is not None:
+        baue_index()
+    return ordner / MAPPACK_DATEI
+
+
+# ---------------------------------------------------------------------------
 # Befehle
 # ---------------------------------------------------------------------------
 

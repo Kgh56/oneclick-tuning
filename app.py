@@ -97,6 +97,7 @@ ART_TEXT = {
     "gleiche Stellen": "Alle Tuning-Stellen identisch",
     "softwarenummer": "Treffer über Softwarenummer – bitte prüfen",
     "eigenes File": "Eigenes File",
+    "mappack archiv": "Map Pack aus dem Archiv",
     "anfrage": "Anfrage – File muss bearbeitet werden",
 }
 # Fahrzeugdaten einer Anfrage: (Feld, Bezeichnung, Pflicht)
@@ -557,7 +558,7 @@ def benachrichtigen(auftrag: dict):
 # (pywebview/WebKit) laedt Downloads ein zweites Mal ueber macOS herunter - OHNE das Anmelde-Cookie. Ohne Zeichen
 # landete dann die Anmeldeseite statt des Files auf dem Mac. Das Zeichen gilt nur fuer genau diesen Pfad und nur GET.
 DOWNLOAD_ENDPUNKTE = {"original", "download", "admin_ticket_datei", "sortieren_datei", "archiv_backup", "eigenes_file_ergebnis",
-                      "archiv_original"}
+                      "archiv_original", "archiv_mappack"}
 DOWNLOAD_GUELTIG = 6 * 3600
 
 
@@ -1231,7 +1232,7 @@ def anfrage_abschicken(aid: str, fahrzeug: dict, wunsch: list, nachricht: str, k
             raise Abgelehnt("Das File ist nicht mehr auf dem Server. Bitte nochmal hochladen.")
         if auftrag["status"] != "ENTWURF":
             return auftrag   # schon abgeschickt (z. B. Doppelklick)
-        if oneclick.MAPPACK in wunsch and oneclick.ORIGINAL in (auftrag.get("angebot") or {}):
+        if oneclick.MAPPACK in wunsch and ist_getunt(auftrag):
             raise Abgelehnt("Für ein Map Pack nur das Original-File hochladen – dieses File ist schon getunt. Bitte lade das unveränderte Original hoch.")   # als getuntes File im Archiv erkannt
         if zu_viele("anfrage", 10, 3600):
             raise Abgelehnt("Zu viele Anfragen in kurzer Zeit. Bitte später nochmal versuchen.")
@@ -1251,6 +1252,12 @@ def anfrage_abschicken(aid: str, fahrzeug: dict, wunsch: list, nachricht: str, k
         speichere_auftrag(auftrag)
     threading.Thread(target=benachrichtigen, args=(auftrag,), daemon=True).start()
     return auftrag
+
+
+def ist_getunt(a: dict) -> bool:
+    """Ist das hochgeladene File nachweislich ein getuntes File aus dem Archiv (Byte fuer Byte, nicht nur ueber die
+    Softwarenummer vermutet)? Dann gibt es kein Map Pack - dafuer brauchen wir das unveraenderte Original."""
+    return (a.get("angebot") or {}).get(oneclick.ORIGINAL, {}).get("art") in ("identisch", "gleiche Stellen")
 
 
 def fahrzeug_text(a: dict) -> str:
@@ -1968,6 +1975,7 @@ def api_auftrag(a: dict) -> dict:
         "preis_text": euro(a["preis"]) if zahlung_aktiv() and a.get("preis") else "",
         "zahlung": "bezahlt" if a.get("bezahlt") else "offen" if zahlung_offen(a) else None,
         "angenommen": bool(a.get("angenommen")) and a["status"] == "WARTET",
+        "getunt": a["status"] == "ENTWURF" and ist_getunt(a),
     }
 
 
@@ -2225,9 +2233,15 @@ def ecu_zuordnen():
 def auftrag_ansicht(aid):
     a = lade_auftrag(aid)
     chat = finde_ticket(a.get("ticket") or "") if session.get("admin") else None
+    mp_archiv = mp_ziel = None
+    if a.get("option") == oneclick.MAPPACK and a["status"] == "WARTET" and session.get("admin"):
+        ori = (AUFTRAEGE / aid / "ori.bin").read_bytes()
+        mp_archiv = oneclick.mappack_treffer(ori)         # fertiges Map Pack im Archiv?
+        mp_ziel = oneclick.identisches_original(ori)      # hier wuerde ein neues Map Pack abgelegt
     return render_template("auftrag.html", a=a, hat_file=hat_file(aid), chat=api_ticket(chat) if chat else None,
                            fahrzeug_felder=FAHRZEUG_FELDER, zahlung=zahlung_aktiv(), euro=euro,
-                           stripe_key=lade_config().get("stripe_key", ""))
+                           stripe_key=lade_config().get("stripe_key", ""), mp_archiv=mp_archiv, mp_ziel=mp_ziel,
+                           mp_ziel_hat=bool(mp_ziel) and oneclick.mappack_pfad(mp_ziel).is_file())
 
 
 @app.route("/auftrag/<aid>/status")
@@ -2820,11 +2834,9 @@ def fertig_hochladen(aid):
     if mappack:   # Map Pack: WinOLS-Export als .json statt eines Steuergeraete-Files, immer zum festen Preis
         preis = None
         try:
-            if not datei.filename.lower().endswith(".json"):
-                raise ValueError
-            json.loads(daten.decode("utf-8-sig"))
-        except ValueError:
-            flash("Bitte das Map Pack als .json-Datei hochladen (aus WinOLS exportiert).")
+            mappack_pruefen(datei.filename, daten)
+        except ValueError as e:
+            flash(str(e))
             return redirect(url_for("auftrag_ansicht", aid=aid))
     elif len(daten) != len(ori):
         flash("Die fertige Datei hat eine andere Größe als das Original.")
@@ -2840,7 +2852,9 @@ def fertig_hochladen(aid):
         speichere_auftrag(auftrag)
     meldung = entscheide(aid, True, wer=session["benutzer"], preis=preis)
 
-    name = "" if mappack else request.form.get("archiv_name", "").strip()   # Map Packs kommen nie ins Archiv
+    if mappack:
+        meldung += mappack_ablegen(ori, daten)
+    name = "" if mappack else request.form.get("archiv_name", "").strip()
     if name:
         try:
             if "+" in auftrag["option"]:
@@ -2852,6 +2866,69 @@ def fertig_hochladen(aid):
             meldung += f" Nicht ins Archiv übernommen: {e}"
     flash(meldung)
     return redirect(url_for("auftrag_ansicht", aid=aid))
+
+
+def mappack_pruefen(dateiname: str, daten: bytes):
+    """Hochgeladenes Map Pack: .json mit gueltigem Inhalt (WinOLS-Export). Wirft ValueError."""
+    try:
+        if not dateiname.lower().endswith(".json"):
+            raise ValueError
+        json.loads(daten.decode("utf-8-sig"))
+    except ValueError:
+        raise ValueError("Bitte das Map Pack als .json-Datei hochladen (aus WinOLS exportiert).") from None
+
+
+def mappack_ablegen(ori: bytes, daten: bytes) -> str:
+    """Nach dem Hochladen zu einer Anfrage: Map Pack auf Wunsch im Archiv ablegen - beim gleichen Original
+    oder als neuer Eintrag mit dem Original des Kunden. Ueberschreibt nie. Rueckgabe: Text fuer die Meldung."""
+    neu_name = request.form.get("mappack_name", "").strip()
+    if request.form.get("mappack_archiv") != "1" and not neu_name:
+        return ""
+    try:
+        with index_sperre:
+            ziel = oneclick.identisches_original(ori)
+            if ziel:
+                oneclick.mappack_speichern(ziel, daten)
+            else:
+                ziel = neu_name
+                if not ziel:
+                    raise ValueError("Bitte einen Archivnamen eingeben.")
+                oneclick.mappack_speichern(ziel, daten, ori)
+        return f" Map Pack im Archiv bei „{ziel}“ gespeichert."
+    except ValueError as e:
+        return f" Map Pack nicht im Archiv gespeichert: {e}"
+
+
+@app.route("/admin/auftrag/<aid>/mappack-archiv", methods=["POST"])
+@admin_noetig
+def mappack_aus_archiv(aid):
+    """Map Pack aus dem Archiv an den Kunden schicken (auf Wunsch zugleich die Anfrage annehmen).
+    Die Datei im Archiv bleibt unveraendert - der Auftrag bekommt eine Kopie."""
+    zurueck = redirect(url_for("auftrag_ansicht", aid=aid))
+    if lade_auftrag(aid).get("option") != oneclick.MAPPACK:
+        abort(404)
+    treffer = oneclick.mappack_treffer((AUFTRAEGE / aid / "ori.bin").read_bytes())
+    if not treffer or treffer["name"] != request.form.get("name"):
+        flash("Das passende Map Pack im Archiv hat sich geändert – bitte die Anfrage nochmal ansehen.")
+        return zurueck
+    daten = oneclick.mappack_pfad(treffer["name"]).read_bytes()
+    with sperre:
+        a = lade_auftrag(aid)
+        if a["status"] != "WARTET":
+            flash(f"Auftrag ist schon {STATUS_TEXT[a['status']].lower()}.")
+            return zurueck
+        if not a.get("angenommen"):
+            if request.form.get("annehmen") != "1":
+                flash("Bitte die Anfrage zuerst annehmen.")
+                return zurueck
+            a["angenommen"] = datetime.now().isoformat(timespec="seconds")
+            a["angenommen_von"] = session["benutzer"]
+        (AUFTRAEGE / aid / "ergebnis.bin").write_bytes(daten)
+        a.update(art="mappack archiv", quelle=treffer["name"])
+        speichere_auftrag(a)
+    meldung = entscheide(aid, True, wer=session["benutzer"])
+    flash(f"{meldung} Map Pack aus dem Archiv („{treffer['name']}“) an den Kunden geschickt.")
+    return zurueck
 
 
 @app.route("/admin/index", methods=["POST"])
@@ -3509,7 +3586,7 @@ def admin_archiv():
     for e in eintraege:
         zaehler.setdefault(e.get("ori_sha256"), []).append(e["name"])
     doppelt = {n: [x for x in namen if x != n] for namen in zaehler.values() if len(namen) > 1 for n in namen}
-    return render_template("archiv.html", eintraege=eintraege, doppelt=doppelt, preise=preise(),
+    return render_template("archiv.html", eintraege=eintraege, doppelt=doppelt, preise=preise(), mappacks=oneclick.mit_mappack(),
                            zahlung=zahlung_aktiv(), euro=euro,
                            eigene=oneclick.eigene_optionen(), archiv_optionen=oneclick.optionen(),
                            standard_namen={**oneclick.STANDARD_OPTIONEN, oneclick.ORIGINAL: oneclick.ORIGINAL_NAME,
@@ -3814,7 +3891,54 @@ def archiv_kennungen(name):
     e = archiv_eintrag(name)
     daten = oneclick.archiv_datei(e).read_bytes()
     wichtig, weitere = kennungen_lesen(daten)
-    return render_template("kennungen.html", titel=f"Kennungen: {name}", e=e, wichtig=wichtig, weitere=weitere, groesse=len(daten))
+    mp = oneclick.mappack_pfad(name)
+    mp_info = {"kb": max(1, round(mp.stat().st_size / 1024)),
+               "zeit": datetime.fromtimestamp(mp.stat().st_mtime).strftime("%d.%m.%Y %H:%M")} if mp.is_file() else None
+    return render_template("kennungen.html", titel=f"Kennungen: {name}", e=e, wichtig=wichtig, weitere=weitere, groesse=len(daten),
+                           mp_info=mp_info)
+
+
+@app.route("/admin/archiv/<name>/mappack")
+@admin_noetig
+def archiv_mappack(name):
+    """Map Pack eines Archiv-Eintrags herunterladen (nur lesen)."""
+    archiv_eintrag(name)
+    pfad = oneclick.mappack_pfad(name)
+    if not pfad.is_file():
+        abort(404)
+    return send_file(pfad, as_attachment=True, download_name=f"{name}_MapPack.json", mimetype="application/octet-stream", max_age=0)
+
+
+@app.route("/admin/archiv/<name>/mappack/hochladen", methods=["POST"])
+@admin_noetig
+def archiv_mappack_hochladen(name):
+    """Map Pack (.json) zum Original im Archiv legen - ein vorhandenes wird nie ueberschrieben."""
+    archiv_eintrag(name)
+    datei = request.files.get("datei")
+    try:
+        if not datei or not datei.filename:
+            raise ValueError("Bitte die .json-Datei auswählen.")
+        daten = datei.read()
+        mappack_pruefen(datei.filename, daten)
+        with index_sperre:
+            oneclick.mappack_speichern(name, daten)
+        flash(f"Map Pack bei „{name}“ gespeichert. Kommt eine Map-Pack-Anfrage mit diesem Original, kannst du es mit einem Klick schicken.")
+    except ValueError as e:
+        flash(str(e))
+    return redirect(url_for("archiv_kennungen", name=name) + "#mappack")
+
+
+@app.route("/admin/archiv/<name>/mappack/loeschen", methods=["POST"])
+@admin_noetig
+def archiv_mappack_loeschen(name):
+    """Map Pack eines Eintrags loeschen - nur auf ausdruecklichen Knopfdruck (mit Rueckfrage im Browser).
+    Original und Tuning-Files bleiben."""
+    archiv_eintrag(name)
+    pfad = oneclick.mappack_pfad(name)
+    if pfad.is_file():
+        pfad.unlink()
+        flash(f"Map Pack bei „{name}“ gelöscht. Original und Tuning-Files sind noch da.")
+    return redirect(url_for("archiv_kennungen", name=name) + "#mappack")
 
 
 def kennungen_lesen(daten: bytes) -> tuple:
@@ -4798,6 +4922,18 @@ Hardware- und Softwarenummer. Oben stehen typische Steuergeräte-Kennungen. Die 
 .kennungen td:first-child{width:110px;white-space:nowrap}.kennungen tr.wichtig td{color:#fff}.kennungen tr.wichtig td:last-child{box-shadow:inset 2px 0 0 var(--m-rot,#e3231b)}</style>
 <script>(function(){var s=document.getElementById('k-suche');if(!s)return;s.addEventListener('input',function(){var q=s.value.trim().toLowerCase();
 document.querySelectorAll('.kennungen tr').forEach(function(r,i){if(i)r.hidden=q&&r.textContent.toLowerCase().indexOf(q)<0;});});})();</script>
+{% if e %}<div class="karte" id="mappack"><h2>{{ optionen[mappack] }}</h2>
+{% if mp_info %}<p>✓ Hier liegt ein Map Pack · {{ mp_info.kb }} KB · gespeichert am {{ mp_info.zeit }}</p>
+<div class="ecu-pruefen" style="margin:12px 0 14px"><a class="btn klein" href="{{ download_url('archiv_mappack', name=e.name) }}"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>Map Pack herunterladen</a>
+<form method="post" action="{{ url_for('archiv_mappack_loeschen', name=e.name) }}" class="inline" onsubmit="return confirm('Map Pack bei „{{ e.name }}“ wirklich löschen? Original und Tuning-Files bleiben.')">
+<input type="hidden" name="csrf" value="{{ session.csrf }}"><button class="btn grau klein">Map Pack löschen</button></form></div>
+<p class="leise" style="font-size:13.5px">Kommt eine Map-Pack-Anfrage mit diesem Original (oder derselben Softwarenummer), siehst du das in der Anfrage
+und kannst es nach dem Prüfen mit einem Klick schicken. Zum Ersetzen erst löschen, dann das neue hochladen.</p>
+{% else %}<p class="leise" style="margin-top:-6px">Noch kein Map Pack. Lade hier die .json aus WinOLS zu diesem Original hoch – kommt später eine
+Map-Pack-Anfrage mit diesem File (oder derselben Softwarenummer), kannst du es nach dem Prüfen mit einem Klick schicken.</p>
+<form method="post" action="{{ url_for('archiv_mappack_hochladen', name=e.name) }}" enctype="multipart/form-data">
+<input type="hidden" name="csrf" value="{{ session.csrf }}"><p><input type="file" name="datei" accept=".json,application/json"></p>
+<button class="btn">Map Pack hochladen</button></form>{% endif %}</div>{% endif %}
 {% endblock %}""",
 
 "text.html": """{% extends "basis.html" %}{% block inhalt %}
@@ -4899,10 +5035,19 @@ der Kunde bekommt bei jedem Schritt Bescheid.{% if zahlung %} Preis: <b>{{ euro(
 der Kunde bekommt es sofort automatisch auf der Seite angezeigt.</p>{% endif %}
 <p style="display:flex;gap:10px;flex-wrap:wrap"><a class="btn" href="{{ download_url('original', aid=a.id) }}">⬇ Original herunterladen</a>
 {% if mp %}<a class="btn grau" href="{{ url_for('auftrag_kennungen', aid=a.id) }}">🔍 File prüfen (Kennungen)</a>{% endif %}</p>
+{% if mp and mp_archiv %}<div class="mp-archiv"><p style="margin:0 0 6px"><b>📦 Im Archiv liegt ein passendes Map Pack:</b> „{{ mp_archiv.name }}“ –
+{% if mp_archiv.art == 'identisch' %}genau dasselbe Original.{% else %}<span class="status s-WARTET">Prüfen</span> gleiche Softwarenummer, aber ein anderes File – bitte vorher ansehen.{% endif %}</p>
+<p style="margin:0 0 12px"><a href="{{ download_url('archiv_mappack', name=mp_archiv.name) }}">Map Pack herunterladen und ansehen</a> ·
+<a href="{{ url_for('archiv_kennungen', name=mp_archiv.name) }}">Eintrag im Archiv</a></p>
+<form method="post" action="{{ url_for('mappack_aus_archiv', aid=a.id) }}">
+<input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="name" value="{{ mp_archiv.name }}">
+{% if not a.angenommen %}<input type="hidden" name="annehmen" value="1"><button class="btn gruen">✓ Annehmen &amp; Map Pack aus dem Archiv schicken</button>
+{% else %}<button class="btn gruen">Map Pack aus dem Archiv schicken</button>{% endif %}</form></div>
+<style>.mp-archiv{margin-top:18px;padding:14px 16px;border:1px solid var(--m-linie,#2a2a2f);border-left:2px solid var(--m-rot,#e3231b);border-radius:4px;background:var(--m-f2,#1a1a1d)}</style>{% endif %}
 {% if mp and not a.angenommen %}
 <form method="post" action="{{ url_for('anfrage_annehmen', aid=a.id) }}" style="margin-top:18px">
 <input type="hidden" name="csrf" value="{{ session.csrf }}">
-<p><b>Passt das File?</b> Dann nimm die Anfrage an – erst danach kannst du das Map Pack hochladen. Sonst unten ablehnen.</p>
+<p>{% if mp_archiv %}<b>Oder nur annehmen</b> und ein anderes Map Pack hochladen.{% else %}<b>Passt das File?</b> Dann nimm die Anfrage an – erst danach kannst du das Map Pack hochladen.{% endif %} Sonst unten ablehnen.</p>
 <button class="btn gruen">✓ Anfrage annehmen</button></form>
 {% else %}{% if mp %}<p class="leise" style="margin-top:14px">✓ Angenommen am {{ a.angenommen[8:10] }}.{{ a.angenommen[5:7] }}. um {{ a.angenommen[11:16] }} Uhr – der Kunde weiß Bescheid.</p>{% endif %}
 <form method="post" action="{{ url_for('fertig_hochladen', aid=a.id) }}" enctype="multipart/form-data" style="margin-top:18px">
@@ -4910,7 +5055,12 @@ der Kunde bekommt es sofort automatisch auf der Seite angezeigt.</p>{% endif %}
 {% if a.option == mappack %}<p><b>Fertiges Map Pack</b> (.json, aus WinOLS exportiert) · Fahrzeug: <b>Auto (PKW)</b>, vom Kunden bestätigt ·
 nur Original-File akzeptiert</p>
 <p><input type="file" name="datei" accept=".json,application/json"></p>
-<div class="hinweis">Der Kunde bekommt es als <code>GH-MAPPING_…_MapPack.json</code>. Map Packs kommen nicht ins Archiv.</div>
+{% if mp_ziel and mp_ziel_hat %}<p class="leise">Bei „{{ mp_ziel }}“ im Archiv liegt schon ein Map Pack – es wird nicht überschrieben.</p>
+{% elif mp_ziel %}<label style="display:flex;gap:8px;align-items:center;margin:4px 0 10px"><input type="checkbox" name="mappack_archiv" value="1" checked style="width:auto;margin:0">
+Auch im Archiv bei „{{ mp_ziel }}“ speichern (gleiches Original)</label>
+{% else %}<input type="text" name="mappack_name" placeholder="Archivname, z. B. golf7_20tdi_03L906018JL (leer = nicht ins Archiv)">{% endif %}
+<div class="hinweis">Der Kunde bekommt es als <code>GH-MAPPING_…_MapPack.json</code>. Im Archiv liegt es neben dem Original – kommt später
+jemand mit demselben File, kannst du es nach dem Prüfen mit einem Klick schicken.</div>
 {% else %}<p><b>Fertiges File</b> (gleiche Größe wie das Original, Checksumme macht das Flash-Tool)</p>
 <p><input type="file" name="datei"></p>
 <input type="text" name="archiv_name" placeholder="Archivname, z. B. golf7_20tdi_03L906018JL (leer = nicht ins Archiv)">
@@ -5114,9 +5264,11 @@ Abschaltungen der Abgasreinigung (DPF, AGR, AdBlue/SCR, Kat, Lambda) werden nich
 <input type="text" name="ecu" value="{{ e.ecu|join(', ') if e.ecu_gemerkt else '' }}" placeholder="z. B. Delco E98" maxlength="40" list="ecu-namen" aria-label="Steuergerät zuordnen" style="min-width:110px">
 <button class="btn grau klein" title="Steuergerät zuordnen und für Files mit dieser Software merken">✓</button></form>{% endif %}
 <div class="ecu-pruefen"><a class="btn grau klein" href="{{ download_url('archiv_original', name=e.name) }}" title="Original herunterladen, z. B. zum Prüfen in WinOLS" aria-label="Original herunterladen"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>Original</a>
-<a class="btn grau klein" href="{{ url_for('archiv_kennungen', name=e.name) }}" title="Kennungen im File ansehen (Steuergerät, Hardware-, Softwarenummer)" aria-label="Kennungen ansehen"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg>Prüfen</a></div></td>
+<a class="btn grau klein" href="{{ url_for('archiv_kennungen', name=e.name) }}" title="Kennungen im File ansehen (Steuergerät, Hardware-, Softwarenummer)" aria-label="Kennungen ansehen"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg>Prüfen</a>
+<a class="btn {{ '' if e.name in mappacks else 'grau ' }}klein" href="{{ url_for('archiv_kennungen', name=e.name) }}#mappack" title="{{ 'Map Pack ansehen' if e.name in mappacks else 'Map Pack (WinOLS, .json) zu diesem Original hochladen' }}"><svg viewBox="0 0 24 24"><path d="M12 3 3 7.5l9 4.5 9-4.5zM3 12l9 4.5 9-4.5M3 16.5l9 4.5 9-4.5"/></svg>{{ 'Map Pack ✓' if e.name in mappacks else 'Map Pack' }}</a></div></td>
 <td>{{ (e.bosch_sw + e.vag_teilenr + (e.conti_nr or []))|join(', ') or '?' }}</td>
-<td>{% for o in e.optionen %}{{ optionen[o] }}{{ ', ' if not loop.last }}{% else %}<span class="leise">nur Original</span>{% endfor %}</td>
+<td>{% for o in e.optionen %}{{ optionen[o] }}{{ ', ' if not loop.last }}{% else %}<span class="leise">nur Original</span>{% endfor %}
+{% if e.name in mappacks %}<br><span class="status s-FREIGEGEBEN" style="margin-top:4px">{{ optionen[mappack] }}</span>{% endif %}</td>
 <td>{{ (e.groesse / 1024)|round|int }} KB</td>
 <td><form method="post" action="{{ url_for('archiv_loeschen', name=e.name) }}" class="inline" onsubmit="return confirm('{{ e.name }} wirklich löschen?')">
 <input type="hidden" name="csrf" value="{{ session.csrf }}"><button class="btn grau klein">Löschen</button></form></td></tr>

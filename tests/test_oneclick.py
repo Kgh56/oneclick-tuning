@@ -1710,6 +1710,105 @@ class WebTests(Basis):
         a.post("/admin/loesungen", data={"csrf": a.csrf, "aktion": "preise", "preis_mappack": "149,00", "name_mappack": "Map Pack"})
         self.assertEqual((A.preise().get("mappack"), A.option_namen()["mappack"]), (14900, "Map Pack"))
 
+    def test_map_pack_im_archiv(self):
+        # Map Pack neben dem Original im Archiv: hochladen, nie ueberschreiben, bei Anfragen mit einem Klick schicken
+        a = self.admin()
+        mails = []
+        self.addCleanup(setattr, A, "mail_im_hintergrund", A.mail_im_hintergrund)
+        A.mail_im_hintergrund = lambda an, betreff, text, **k: mails.append((an, betreff, text))
+        hoch = lambda name, inhalt, datei="pack.json": html.unescape(a.post(
+            f"/admin/archiv/{name}/mappack/hochladen", data={"csrf": a.csrf, "datei": (io.BytesIO(inhalt), datei)},
+            content_type="multipart/form-data", follow_redirects=True).text)
+        self.assertIn("Noch kein Map Pack", html.unescape(a.get("/admin/archiv/Golf7/kennungen").text))
+        self.assertIn(".json-Datei hochladen", hoch("Golf7", b"kein json"))
+        self.assertIn(".json-Datei hochladen", hoch("Golf7", b'{"a": 1}', "pack.kp"))
+        pack = json.dumps({"maps": [{"name": "Ladedruck Soll"}]}).encode()
+        self.assertIn("Map Pack bei „Golf7“ gespeichert", hoch("Golf7", pack))
+        pfad = oneclick.ARCHIV / "Golf7" / "mappack.json"
+        self.assertEqual(pfad.read_bytes(), pack)
+        self.assertIn("liegt schon ein Map Pack", hoch("Golf7", b'{"anders": 1}'))
+        self.assertEqual(pfad.read_bytes(), pack)   # nie ueberschrieben
+        self.assertIn(self.kunde.post("/admin/archiv/Golf7/mappack/loeschen").status_code, (302, 400))   # nur Admin
+        self.assertEqual(pfad.read_bytes(), pack)
+        self.assertEqual(len(oneclick.lade_index()["eintraege"]), 2)   # Index unveraendert, Original und Tuning bleiben
+        seite = html.unescape(a.get("/admin/archiv").text)
+        self.assertIn("Map Pack ✓", seite)
+        self.assertIn("Map Pack herunterladen", html.unescape(a.get("/admin/archiv/Golf7/kennungen").text))
+        r = a.get("/admin/archiv/Golf7/mappack")
+        self.assertEqual((r.data, r.mimetype), (pack, "application/octet-stream"))
+        self.assertEqual(self.kunde.get("/admin/archiv/Golf7/mappack").status_code, 302)
+
+        # 1) Kunde mit genau diesem Original: Annehmen & aus dem Archiv schicken (ein Klick)
+        aid = self.hochladen(self.golf, "golf.bin")
+        self.assertEqual(self.anfrage(aid, wunsch=["mappack"], pkw=True).json["status"], "WARTET")
+        seite = html.unescape(a.get(f"/auftrag/{aid}").text)
+        self.assertIn("Im Archiv liegt ein passendes Map Pack", seite)
+        self.assertIn("genau dasselbe Original", seite)
+        self.assertIn("Annehmen & Map Pack aus dem Archiv schicken", seite)
+        r = a.post(f"/admin/auftrag/{aid}/mappack-archiv", data={"csrf": a.csrf, "name": "BMW", "annehmen": "1"}, follow_redirects=True)
+        self.assertIn("hat sich geändert", html.unescape(r.text))
+        self.assertEqual(self.auftrag(aid)["status"], "WARTET")
+        r = a.post(f"/admin/auftrag/{aid}/mappack-archiv", data={"csrf": a.csrf, "name": "Golf7", "annehmen": "1"}, follow_redirects=True)
+        self.assertIn("aus dem Archiv („Golf7“) an den Kunden geschickt", html.unescape(r.text))
+        j = self.auftrag(aid)
+        self.assertEqual((j["status"], j["art"], j["quelle"], j["preis"]), ("FREIGEGEBEN", "mappack archiv", "Golf7", 1750))
+        self.assertTrue(j["angenommen"])
+        self.assertEqual(self.laden(aid).data, pack)
+        self.assertEqual(pfad.read_bytes(), pack)   # Archiv-Datei unveraendert
+        self.assertTrue(any("ist fertig" in m[1] for m in mails), mails)
+
+        # 2) anderes Original mit derselben Softwarenummer (z. B. andere Fahrgestellnummer): kein "getunt", Treffer zum Pruefen
+        golf2 = bytearray(self.golf)
+        golf2[0x20000:0x20010] = bytes(16)
+        aid2 = self.kunde.post("/api/pruefen", data={"datei": (io.BytesIO(bytes(golf2)), "golf2.bin")},
+                               content_type="multipart/form-data").json["id"]
+        self.assertFalse(self.kunde.get(f"/api/auftrag/{aid2}").json.get("getunt"))
+        self.assertEqual(self.anfrage(aid2, wunsch=["mappack"], pkw=True).json.get("status"), "WARTET")
+        seite = html.unescape(a.get(f"/auftrag/{aid2}").text)
+        self.assertIn("gleiche Softwarenummer, aber ein anderes File", seite)
+        r = a.post(f"/admin/auftrag/{aid2}/mappack-archiv", data={"csrf": a.csrf, "name": "Golf7"}, follow_redirects=True)
+        self.assertIn("zuerst annehmen", html.unescape(r.text))   # ohne Annehmen nichts schicken
+        a.post(f"/admin/auftrag/{aid2}/annehmen", data={"csrf": a.csrf})
+        seite = html.unescape(a.get(f"/auftrag/{aid2}").text)
+        self.assertIn("Map Pack aus dem Archiv schicken", seite)
+        self.assertIn('name="mappack_name"', seite)   # anderes File -> eigener Eintrag statt Golf7
+
+        # 3) neues Original: Map Pack hochladen und dabei als neuen Archiv-Eintrag speichern
+        neu = bytes(zufall(GROESSE, 77))
+        aid3 = self.kunde.post("/api/pruefen", data={"datei": (io.BytesIO(neu), "neu.bin")},
+                               content_type="multipart/form-data").json["id"]
+        self.anfrage(aid3, wunsch=["mappack"], pkw=True)
+        self.assertNotIn("Im Archiv liegt ein passendes Map Pack", html.unescape(a.get(f"/auftrag/{aid3}").text))
+        a.post(f"/admin/auftrag/{aid3}/annehmen", data={"csrf": a.csrf})
+        self.assertIn('name="mappack_name"', a.get(f"/auftrag/{aid3}").text)
+        pack3 = b'{"maps": ["Raildruck Soll"]}'
+        r = a.post(f"/admin/auftrag/{aid3}/fertig", data={"csrf": a.csrf, "datei": (io.BytesIO(pack3), "neu.json"),
+                                                          "mappack_name": "Golf7"},
+                   content_type="multipart/form-data", follow_redirects=True)
+        self.assertIn("gibt es „Golf7“ schon", html.unescape(r.text))   # bestehender Eintrag wird nicht angefasst
+        self.assertEqual(self.auftrag(aid3)["status"], "FREIGEGEBEN")   # der Kunde bekommt sein Map Pack trotzdem
+        self.assertEqual(pfad.read_bytes(), pack)
+        aid4 = self.kunde.post("/api/pruefen", data={"datei": (io.BytesIO(neu), "neu.bin")},
+                               content_type="multipart/form-data").json["id"]
+        self.anfrage(aid4, wunsch=["mappack"], pkw=True)
+        a.post(f"/admin/auftrag/{aid4}/annehmen", data={"csrf": a.csrf})
+        r = a.post(f"/admin/auftrag/{aid4}/fertig", data={"csrf": a.csrf, "datei": (io.BytesIO(pack3), "neu.json"),
+                                                          "mappack_name": "neu_mappack"},
+                   content_type="multipart/form-data", follow_redirects=True)
+        self.assertIn("im Archiv bei „neu_mappack“ gespeichert", html.unescape(r.text))
+        self.assertEqual((oneclick.ARCHIV / "neu_mappack" / "ori.bin").read_bytes(), neu)
+        self.assertEqual((oneclick.ARCHIV / "neu_mappack" / "mappack.json").read_bytes(), pack3)
+        self.assertIn("neu_mappack", [e["name"] for e in oneclick.lade_index()["eintraege"]])
+        self.assertEqual(oneclick.mappack_treffer(neu), {"name": "neu_mappack", "art": "identisch"})
+
+        # 4) Loeschen nur per Knopf: Original und Tuning-Files bleiben
+        r = a.post("/admin/archiv/Golf7/mappack/loeschen", data={"csrf": a.csrf}, follow_redirects=True)
+        self.assertIn("Original und Tuning-Files sind noch da", html.unescape(r.text))
+        self.assertFalse(pfad.exists())
+        self.assertEqual({p.name for p in (oneclick.ARCHIV / "Golf7").iterdir()},
+                         {"Golf7_ORI.bin", "Golf7_StartStop.bin", "Golf7_Stage1.bin"})
+        self.assertIsNone(oneclick.mappack_treffer(self.golf))
+
     def test_ablehnen_mit_grund(self):
         aid = self.hochladen(self.golf)
         self.bestellen(aid, "stage1")
