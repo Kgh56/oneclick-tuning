@@ -3677,6 +3677,13 @@ def archiv_neu():
     fehler = [f"{namen[opt]}: andere Dateigröße als das Original." if len(d) != len(ori)
               else f"{namen[opt]}: ist identisch mit dem Original." for opt, d in mods.items()
               if len(d) != len(ori) or d == ori]
+    mp, mp_daten = request.files.get("mappack"), None
+    if mp and mp.filename:   # Map Pack (WinOLS, .json) gleich mit
+        mp_daten = mp.read()
+        try:
+            mappack_pruefen(mp.filename, mp_daten)
+        except ValueError as e:
+            fehler.append(f"{option_namen()[oneclick.MAPPACK]}: {e}")
     if fehler:
         for f in fehler:
             flash(f"Nicht gespeichert – {f}")
@@ -3685,12 +3692,28 @@ def archiv_neu():
     try:
         with index_sperre:
             erg = archiv_speichern(sicherer_name(eingabe), ori, mods)
+            mp_meldung = mappack_zum_eintrag(erg["name"], mp_daten) if mp_daten is not None else ""
     except Abgelehnt as e:
         flash(str(e))
         return redirect(url_for("admin_archiv"))
-    for m in archiv_meldungen(erg):
+    meldungen = archiv_meldungen(erg)
+    if mp_meldung:
+        meldungen = [m for m in meldungen if not m.endswith("nichts geändert.")] + [mp_meldung]
+    for m in meldungen:
         flash(m)
     return redirect(url_for("admin_archiv"))
+
+
+def mappack_zum_eintrag(name: str, daten: bytes) -> str:
+    """Map Pack beim Archiv-Eintrag ablegen (beim Hochladen von Original + Tuning). Ueberschreibt nie."""
+    pfad = oneclick.mappack_pfad(name)
+    if pfad.is_file() and pfad.read_bytes() == daten:
+        return f"„{name}“: Map Pack schon genau so vorhanden – übersprungen."
+    try:
+        oneclick.mappack_speichern(name, daten)
+        return f"„{name}“: Map Pack (WinOLS) gespeichert."
+    except ValueError as e:
+        return f"Map Pack nicht gespeichert – {e}"
 
 
 @app.route("/admin/archiv/kennt", methods=["POST"])
@@ -4044,7 +4067,8 @@ def zum_sortieren_aus(quelle: Path) -> int:
             paket, teil = [], teil + 1
 
     for ordner in fahrzeuge:
-        dateien = sorted(p for p in ordner.iterdir() if p.is_file() and not p.name.startswith("."))
+        dateien = sorted(p for p in ordner.iterdir() if p.is_file() and not p.name.startswith(".")
+                         and p.name != oneclick.MAPPACK_DATEI)   # Map Packs bleiben in der Sicherung, nie als Original/Stage sortieren
         if len(paket) + len(dateien) > 2500:   # ein Fahrzeug nie auf zwei Stapel verteilen
             ablegen()
         paket += [(f"{ordner.name}__{d.name}", d.read_bytes) for d in dateien]
@@ -5177,11 +5201,13 @@ Ist das Original schon im Archiv, wird automatisch dort ergänzt.</label>
 <div class="dateien">
 <label class="datei pflicht"><span>Original *</span><input type="file" name="ori"></label>
 {% for key, titel in archiv_optionen.items() %}<label class="datei"><span>{{ titel }}</span><input type="file" name="{{ key }}"></label>{% endfor %}
+<label class="datei"><span>{{ optionen[mappack] }}</span><input type="file" name="mappack" accept=".json,application/json"></label>
 </div>
 <div id="kennt" class="hinweis" style="display:none;padding:12px 14px;border-radius:12px;border:1px solid;line-height:1.6;border-color:rgba(255,159,10,.5);background:rgba(255,159,10,.08);color:#ffd28a"></div>
 <button class="btn" id="nlos">Speichern</button>
 <div class="hinweis">Original und die vorhandenen Tuning-Files auswählen, die übrigen Felder leer lassen. Alle Files müssen gleich groß sein (gleiche Leseart).
-Nur ein Original ohne Tuning-File geht auch: Dann bekommen Kunden mit einem fremden Tuning-File derselben Software „Original (Rückrüsten)“ angeboten.</div>
+Nur ein Original ohne Tuning-File geht auch: Dann bekommen Kunden mit einem fremden Tuning-File derselben Software „Original (Rückrüsten)“ angeboten.
+Das Map Pack (WinOLS) als .json kannst du gleich mit hochladen – es liegt dann neben dem Original und lässt sich bei Map-Pack-Anfragen mit einem Klick schicken.</div>
 </form></div>
 
 <div class="karte"><h2>Viele Fahrzeuge auf einmal (ZIP)</h2>
@@ -5303,13 +5329,13 @@ async function kennt(){
   const sh={}; for(const x of felder) sh[x.name]=await hash(x.files[0]);
   const titel=x=>x.closest('label').querySelector('span').textContent.replace(' *','');
   const fd=new FormData(); fd.append('csrf','{{ session.csrf }}'); fd.append('ori',sh.ori||'');
-  fd.append('mods',felder.filter(x=>x.name!=='ori').map(x=>sh[x.name]).join(','));
+  fd.append('mods',felder.filter(x=>x.name!=='ori'&&x.name!=='mappack').map(x=>sh[x.name]).join(','));
   let a; try{a=await (await fetch('{{ url_for('archiv_kennt_api') }}',{method:'POST',body:fd})).json()}catch(e){return}
   const z=[], esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
   if(a.ori){z.push(`⚠️ Dieses Original ist schon im Archiv als <b>${esc(a.ori.name)}</b> (${esc(a.ori.optionen.join(', ')||'nur Original')}). `+
     'Beim Speichern wird dort ergänzt – es entsteht kein doppeltes Fahrzeug.');
     const n=document.querySelector('#nf input[name=name]'); n.value=a.ori.name;}
-  for(const x of felder){const m=x.name!=='ori'&&a.mods[sh[x.name]];
+  for(const x of felder){const m=x.name!=='ori'&&x.name!=='mappack'&&a.mods[sh[x.name]];
     if(m) z.push(`⚠️ ${esc(titel(x))}: genau dieses File liegt schon bei <b>${esc(m.name)}</b> (${esc(m.option)}).`);}
   box.innerHTML=z.join('<br>'); box.style.display=z.length?'block':'none';
 }

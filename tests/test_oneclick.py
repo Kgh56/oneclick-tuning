@@ -1888,6 +1888,47 @@ class WebTests(Basis):
         r = a.post("/admin/archiv/neu", data=daten, content_type="multipart/form-data", follow_redirects=True)
         return r.text
 
+    def test_map_pack_beim_hochladen_ins_archiv(self):
+        # Original + Stage 1 + Map Pack in einem Rutsch hochladen
+        a = self.admin()
+        self.assertIn('name="mappack"', a.get("/admin/archiv").text)
+        ori = zufall(GROESSE, 31)
+        st1 = bytearray(ori); st1[0x6000:0x6008] = bytes(8)
+        pack = b'{"maps": [{"name": "Ladedruck Soll"}]}'
+        senden = lambda ori, mods, mp, mp_name="polo.json": html.unescape(a.post("/admin/archiv/neu", data={
+            "csrf": a.csrf, "name": "Polo6", "ori": (io.BytesIO(bytes(ori)), "o.bin"),
+            **{o: (io.BytesIO(bytes(d)), f"{o}.bin") for o, d in mods.items()},
+            **({"mappack": (io.BytesIO(mp), mp_name)} if mp is not None else {})},
+            content_type="multipart/form-data", follow_redirects=True).text)
+        r = senden(ori, {"stage1": st1}, b"kein json")
+        self.assertIn("Nicht gespeichert – Map Pack (WinOLS)", r)
+        self.assertFalse((oneclick.ARCHIV / "Polo6").exists())   # nichts halb gespeichert
+        r = senden(ori, {"stage1": st1}, pack)
+        self.assertIn("„Polo6“ angelegt mit Stage 1", r)
+        self.assertIn("„Polo6“: Map Pack (WinOLS) gespeichert", r)
+        ordner = oneclick.ARCHIV / "Polo6"
+        self.assertEqual({p.name for p in ordner.iterdir()}, {"ori.bin", "stage1.bin", "mappack.json"})
+        self.assertEqual((ordner / "mappack.json").read_bytes(), pack)
+        e = next(e for e in oneclick.lade_index()["eintraege"] if e["name"] == "Polo6")
+        self.assertEqual(list(e["optionen"]), ["stage1"])   # das Map Pack ist keine Tuning-Loesung
+        self.assertEqual(oneclick.mappack_treffer(bytes(ori)), {"name": "Polo6", "art": "identisch"})
+        self.assertIn("schon genau so vorhanden", senden(ori, {}, pack))
+        r = senden(ori, {}, b'{"anders": 1}')
+        self.assertIn("liegt schon ein Map Pack", r)
+        self.assertNotIn("nichts geändert", r)
+        self.assertEqual((ordner / "mappack.json").read_bytes(), pack)   # nie ueberschrieben
+        # vorhandenes Original (Golf7) nur mit Map Pack ergaenzen: Tuning-Files bleiben
+        r = senden(self.golf, {}, pack)
+        self.assertIn("„Golf7“: Map Pack (WinOLS) gespeichert", r)
+        self.assertEqual({p.name for p in (oneclick.ARCHIV / "Golf7").iterdir()},
+                         {"ori.bin", "stage1.bin", "startstopp.bin", "mappack.json"})
+        # "Alles neu sortieren": Map Packs kommen nicht auf den Sortier-Stapel (bleiben in der Sicherung)
+        quelle = Path(self.tmp.name) / "sicherung_test"
+        (quelle / "X").mkdir(parents=True)
+        (quelle / "X" / "ori.bin").write_bytes(bytes(ori)); (quelle / "X" / "mappack.json").write_bytes(pack)
+        self.assertEqual(A.zum_sortieren_aus(quelle), 1)
+        self.assertTrue((quelle / "X" / "mappack.json").exists())
+
     def test_fahrzeug_ohne_namen(self):
         a = self.admin()
         neu = zufall(GROESSE, 12)
