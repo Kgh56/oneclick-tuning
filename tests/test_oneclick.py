@@ -73,6 +73,7 @@ class Basis(unittest.TestCase):
         A.INSTALLATIONEN = d / "installationen.json"
         A.DOWNLOADS = d / "downloads.json"
         A.UMSATZ_DATEI = d / "umsatz.json"
+        A.SHOP_DATEI, A.BESTELLUNGEN_DATEI = d / "shop.json", d / "bestellungen.json"
         A.speichere_config({"archiv_sofort": False})   # alte Tests pruefen den Ablauf mit Freigabe; Sofort-Kauf siehe test_sofort_kauf_*
         A.SICHERUNGEN = d / "sicherungen"
         A.neuaufbau.update(laeuft=False, text="")
@@ -2834,3 +2835,271 @@ def zipfile_modul():
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ShopTests(WebTests):
+    """WinOLS-Credits: Pakete anlegen, kaufen (WinOLS-Kundennummer Pflicht), bezahlen, buchen, stornieren."""
+
+    def setUp(self):
+        super().setUp()
+        self.stripe = {"anfragen": [], "sitzungen": {}}
+        A._stripe_zuletzt.clear()
+        self.mails = []
+        self.addCleanup(setattr, A, "mail_im_hintergrund", A.mail_im_hintergrund)
+        A.mail_im_hintergrund = lambda an, betreff, text, **k: self.mails.append((an, betreff, text))
+
+        def stripe(methode, pfad, felder=None):
+            self.stripe["anfragen"].append((methode, pfad, dict(felder or [])))
+            if methode == "POST" and pfad == "/checkout/sessions":
+                f = dict(felder)
+                s = {"id": f"cs_{len(self.stripe['sitzungen'])}", "url": "https://checkout.stripe.test/x",
+                     "status": "open", "payment_status": "unpaid", "currency": "eur",
+                     "amount_total": int(f["line_items[0][price_data][unit_amount]"]) * int(f["line_items[0][quantity]"]),
+                     "metadata": {k[9:-1]: v for k, v in f.items() if k.startswith("metadata[")}, "payment_intent": "pi_1"}
+                self.stripe["sitzungen"][s["id"]] = s
+                return dict(s)
+            if methode == "GET" and pfad.startswith("/checkout/sessions/"):
+                return dict(self.stripe["sitzungen"][pfad.rsplit("/", 1)[1]])
+            return {}
+        A.stripe_anfrage = stripe
+
+    def paket(self, a, **felder):
+        daten = {"csrf": a.csrf, "aktion": "produkt", "credits": "50", "preis": "49,00", "max_menge": "10", "aktiv": "1", **felder}
+        return html.unescape(a.post("/admin/shop", data=daten, follow_redirects=True).text)
+
+    def kaufen(self, **daten):
+        pid = A.shop_produkte()[0]["id"]
+        return self.kunde.post("/api/shop/bestellen", json={"produkt": pid, "menge": 2, "angabe": "123456", "zustimmung": True, **daten})
+
+    def test_credits_ohne_online_bezahlung(self):
+        a = self.admin()
+        self.assertEqual(self.kunde.get("/api/shop").json["produkte"], [])
+        self.assertIn("Anzahl Credits", self.paket(a, credits=""))
+        self.assertEqual(A.shop_produkte(), [])
+        self.assertIn("„50 WinOLS-Credits“ angelegt", self.paket(a))
+        p = self.kunde.get("/api/shop").json["produkte"][0]
+        self.assertEqual((p["name"], p["credits"], p["preis"], p["angabe"]), ("50 WinOLS-Credits", 50, 4900, "WinOLS-Kundennummer"))
+        self.assertEqual(self.kunde.get("/api/preise").json["shop"][0]["credits"], 50)
+        # WinOLS-Kundennummer ist Pflicht, Zustimmung auch, Menge begrenzt
+        r = self.kaufen(angabe="")
+        self.assertEqual((r.status_code, r.json.get("feld")), (422, "angabe"))
+        self.assertEqual(self.kaufen(angabe="!!").status_code, 422)
+        self.assertEqual(self.kaufen(zustimmung=False).status_code, 422)
+        self.assertEqual(self.kaufen(menge=11).status_code, 422)
+        fremd = A.app.test_client(); fremd.environ_base.pop("HTTP_X_KONTO", None)   # ohne Anmeldung
+        self.assertEqual(fremd.post("/api/shop/bestellen", json={}).status_code, 401)
+        j = self.kaufen().json
+        b = j["bestellung"]
+        self.assertEqual((j["url"], b["status"], b["credits"], b["summe"], b["angabe"], b["online_zahlen"]),
+                         ("", "OFFEN", 100, 9800, "123456", False))
+        self.assertEqual(self.stripe["anfragen"], [])   # ohne Stripe keine Bezahlseite
+        seite = html.unescape(a.get("/admin/shop").text)
+        self.assertIn("Online-Bezahlung ist noch nicht eingerichtet", seite)
+        self.assertIn("Zahlung erhalten", seite)
+        # von Hand bezahlt -> Umsatz, Mail, Hinweis im Admin
+        a.post(f"/admin/shop/bestellung/{b['id']}", data={"csrf": a.csrf, "aktion": "bezahlt"})
+        self.assertEqual(A.bestellung_finden(b["id"])["status"], "BEZAHLT")
+        u = next(e for e in A.lade_umsatz() if e["id"] == f"shop:{b['id']}")
+        self.assertEqual((u["betrag"], u["name"], u["typ"]), (9800, "WinOLS-Credits", "shop"))
+        self.assertTrue(any("Danke für deine Bestellung: 100 WinOLS-Credits" in m[1] for m in self.mails), self.mails)
+        self.assertIn("1 Credit-Bestellung bezahlt", html.unescape(a.get("/admin").text))
+        seite = html.unescape(a.get("/admin/shop").text)
+        self.assertIn("100 Credits buchen", seite)
+        self.assertIn("123456", seite)
+        self.assertIn(("WinOLS-Credits", 9800), [(n, x["umsatz"]) for n, x in A.umsatz_auswertung()["loesungen"]])
+        # zurueckziehen geht nur unbezahlt
+        self.assertEqual(self.kunde.post(f"/api/shop/{b['id']}/zurueckziehen").status_code, 422)
+        # erledigt -> Kunde bekommt Bescheid
+        a.post(f"/admin/shop/bestellung/{b['id']}", data={"csrf": a.csrf, "aktion": "erledigt", "lieferung": ""})
+        x = self.kunde.get(f"/api/shop/{b['id']}").json
+        self.assertEqual(x["status"], "ERLEDIGT")
+        self.assertIn("100 WinOLS-Credits wurden auf deine WinOLS-Kundennummer 123456 gebucht", x["lieferung"])
+        self.assertTrue(any("sind gebucht" in m[1] for m in self.mails))
+        self.assertIn("nicht (mehr)", html.unescape(a.post(f"/admin/shop/bestellung/{b['id']}", data={"csrf": a.csrf, "aktion": "bezahlt"},
+                                                          follow_redirects=True).text))
+        # fremde Bestellungen sieht niemand
+        self.assertEqual(fremd.get(f"/api/shop/{b['id']}").status_code, 401)
+
+    def test_credits_mit_stripe(self):
+        A.speichere_config({"stripe_key": "sk_test_abc", "stripe_webhook_secret": "whsec_test", "basis_url": "https://files.test"})
+        a = self.admin()
+        self.paket(a)
+        j = self.kaufen(menge=3).json
+        b = j["bestellung"]
+        self.assertEqual(j["url"], "https://checkout.stripe.test/x")
+        felder = self.stripe["anfragen"][-1][2]
+        self.assertEqual((felder["line_items[0][quantity]"], felder["line_items[0][price_data][unit_amount]"], felder["metadata[bestellung]"]),
+                         ("3", "4900", b["id"]))
+        self.assertEqual(felder["success_url"], f"https://files.test/?shop_bezahlt={b['id']}")
+        s = self.stripe["sitzungen"]["cs_0"]
+        # falscher Betrag wird nicht verbucht
+        self.assertFalse(A.zahlung_verbuchen({**s, "payment_status": "paid", "amount_total": 100}))
+        self.assertEqual(A.bestellung_finden(b["id"])["status"], "OFFEN")
+        # Webhook
+        inhalt = json.dumps({"type": "checkout.session.completed", "data": {"object": {**s, "payment_status": "paid"}}}).encode()
+        import hashlib as h, hmac as hm
+        zeit = str(int(time.time()))
+        sig = hm.new(b"whsec_test", zeit.encode() + b"." + inhalt, h.sha256).hexdigest()
+        self.assertEqual(self.client().post("/stripe/webhook", data=inhalt, content_type="application/json",
+                                            headers={"Stripe-Signature": f"t={zeit},v1={sig}"}).status_code, 200)
+        x = A.bestellung_finden(b["id"])
+        self.assertEqual((x["status"], x["betrag"]), ("BEZAHLT", 14700))
+        self.assertEqual(sum(1 for e in A.lade_umsatz() if e["id"] == f"shop:{b['id']}"), 1)
+        self.assertFalse(A.zahlung_verbuchen({**s, "payment_status": "paid"}))   # nicht doppelt
+        # ohne Webhook: Nachfragen bei Stripe beim Abruf
+        b2 = self.kaufen(menge=1).json["bestellung"]
+        self.stripe["sitzungen"]["cs_1"]["payment_status"] = "paid"
+        A._stripe_zuletzt.clear()
+        self.assertEqual(self.kunde.get(f"/api/shop/{b2['id']}").json["status"], "BEZAHLT")
+        # offene Bestellung spaeter bezahlen / zurueckziehen
+        b3 = self.kaufen(menge=1).json["bestellung"]
+        self.assertTrue(next(x for x in self.kunde.get("/api/shop").json["bestellungen"] if x["id"] == b3["id"])["online_zahlen"])
+        self.assertEqual(self.kunde.post(f"/api/shop/{b3['id']}/bezahlen", json={}).status_code, 422)
+        self.assertEqual(self.kunde.post(f"/api/shop/{b3['id']}/bezahlen", json={"zustimmung": True}).json["url"],
+                         "https://checkout.stripe.test/x")
+        self.assertEqual(self.kunde.post(f"/api/shop/{b3['id']}/zurueckziehen").json["status"], "STORNIERT")
+        # bezahlte Bestellung stornieren: erst nach Erstattung, dann zaehlt der Umsatz nicht mehr
+        r = html.unescape(a.post(f"/admin/shop/bestellung/{b['id']}", data={"csrf": a.csrf, "aktion": "storno", "grund": "Nummer falsch"},
+                                 follow_redirects=True).text)
+        self.assertIn("zuerst das Geld erstatten", r)
+        self.assertEqual(A.bestellung_finden(b["id"])["status"], "BEZAHLT")
+        a.post(f"/admin/shop/bestellung/{b['id']}", data={"csrf": a.csrf, "aktion": "storno", "grund": "Nummer falsch", "erstattet": "1"})
+        self.assertEqual(A.bestellung_finden(b["id"])["status"], "STORNIERT")
+        self.assertTrue(next(e for e in A.lade_umsatz() if e["id"] == f"shop:{b['id']}")["storniert"])
+        self.assertEqual(A.umsatz_auswertung()["summe"], 4900)   # nur noch b2
+        self.assertTrue(any("storniert" in m[1] and "erstattet" in m[2] for m in self.mails))
+
+    def test_pakete_verwalten_und_konto_loeschen(self):
+        a = self.admin()
+        self.paket(a)
+        self.paket(a, credits="100", preis="89,00", name="Profi-Paket", beschreibung="Für Vielkäufer")
+        ids = [p["id"] for p in A.shop_produkte()]
+        a.post("/admin/shop", data={"csrf": a.csrf, "aktion": "hoch", "id": ids[1]})
+        self.assertEqual([p["name"] for p in A.shop_produkte()], ["Profi-Paket", "50 WinOLS-Credits"])
+        b = self.kaufen().json["bestellung"]   # kauft das erste Paket (Profi-Paket)
+        self.assertEqual(b["credits"], 200)
+        self.paket(a, id=ids[1], credits="100", preis="89,00", name="Profi-Paket", aktiv="")   # ausgeblendet
+        self.assertEqual([p["name"] for p in self.kunde.get("/api/shop").json["produkte"]], ["50 WinOLS-Credits"])
+        a.post("/admin/shop", data={"csrf": a.csrf, "aktion": "loeschen", "id": ids[1]})
+        self.assertEqual(len(A.shop_produkte()), 1)
+        self.assertEqual(self.kunde.get(f"/api/shop/{b['id']}").json["produkt"], "Profi-Paket")   # Bestellung bleibt
+        self.assertIn("Profi-Paket", html.unescape(a.get("/admin/shop").text))
+        a.post("/admin/kunden", data={"csrf": a.csrf, "aktion": "loeschen", "konto": "kunde@example.com"})
+        self.assertTrue(A.bestellung_finden(b["id"])["konto"].startswith("gelöscht:"))
+
+    def evc_nachbau(self, antworten):
+        """EVC-Reseller-API nachgebaut (Version 2, reines JSON). antworten: verb -> dict | Exception | Funktion(q)."""
+        import urllib.parse as up
+        aufrufe = []
+        def http(url):
+            q = dict(up.parse_qsl(up.urlsplit(url).query))
+            aufrufe.append(q)
+            a = antworten[q["verb"]]
+            a = a(q) if callable(a) else a
+            if isinstance(a, Exception):
+                raise a
+            return json.dumps(a)
+        self.addCleanup(setattr, A, "evc_http", A.evc_http)
+        A.evc_http = http
+        self.addCleanup(setattr, A, "evc_starten", A.evc_starten)
+        A.evc_starten = lambda bid: A.evc_buchen(bid)   # im Test sofort statt im Hintergrund
+        return aufrufe
+
+    def test_credits_automatisch_ueber_evc(self):
+        ja = lambda wert=True, meldung="": {"success": True, "status": "OK", "data": {"value": wert, **({"message": meldung} if meldung else {})}}
+        antworten = {"checkevccustomer": ja(True, "evc customer exists"), "checkcustomer": ja(True),
+                     "listcustomers": {"success": True, "status": "OK", "data": [{"Customer": 1, "Credits": 0}]},
+                     "addcustomer": ja(True), "addcustomeraccount": ja(160),
+                     "getrecentaccountchanges": {"success": True, "status": "OK", "data": [
+                         {"Date": "2027-01-01T10:00:00", "CreditsBefore": 60, "CreditsAfter": 160, "Description": "Reseller"}]}}
+        aufrufe = self.evc_nachbau(antworten)
+        A.speichere_config({"stripe_key": "sk_test_abc", "stripe_webhook_secret": "whsec_test", "basis_url": "https://files.test"})
+        a = self.admin()
+        # Einstellungen: Kennwort wird nie angezeigt
+        r = html.unescape(a.post("/admin/einstellungen", data={"csrf": a.csrf, "aktion": "evc", "evc_nutzer": "12ab"}, follow_redirects=True).text)
+        self.assertIn("nur aus Ziffern", r)
+        a.post("/admin/einstellungen", data={"csrf": a.csrf, "aktion": "evc", "evc_apiid": "api-test-id", "evc_nutzer": "555555",
+                                             "evc_passwort": "GeheimesApiKennwort1", "evc_auto": "1"})
+        self.assertTrue(A.evc_auto())
+        seite = a.get("/admin/einstellungen").text
+        self.assertNotIn("GeheimesApiKennwort1", seite)
+        self.assertNotIn("api-test-id", seite)
+        r = html.unescape(a.post("/admin/einstellungen", data={"csrf": a.csrf, "aktion": "evc_test"}, follow_redirects=True).text)
+        self.assertIn("Verbindung zu EVC klappt", r)
+        self.assertIn("1 persönliche Kunden", r)
+        self.assertEqual((aufrufe[0]["username"], aufrufe[0]["password"], aufrufe[0]["bPureJson"]), ("555555", "GeheimesApiKennwort1", "1"))
+        antworten["checkevccustomer"] = {"success": False, "status": "FAIL", "message": "no user authorization"}
+        r = html.unescape(a.post("/admin/einstellungen", data={"csrf": a.csrf, "aktion": "evc_test"}, follow_redirects=True).text)
+        self.assertIn("EVC sagt: no user authorization", r)
+        self.assertNotIn("GeheimesApiKennwort1", r)
+        self.paket(a)
+        # unbekannte Kundennummer
+        antworten["checkevccustomer"] = ja(False, "unknown evc customer")
+        r = self.kaufen()
+        self.assertEqual((r.status_code, r.json["feld"]), (422, "angabe"))
+        self.assertIn("kennt EVC nicht", r.json["fehler"])
+        self.assertEqual(A.lade_bestellungen(), [])
+        self.assertEqual(self.kaufen(angabe="12ab").status_code, 422)   # nur Ziffern
+        # noch kein persoenlicher Kunde: eintragen, EVC schickt Bestaetigungs-Mail, erst danach bezahlen
+        antworten["checkevccustomer"] = ja(True, "evc customer exists")
+        antworten["checkcustomer"] = ja(False)
+        r = self.kaufen()
+        self.assertEqual((r.status_code, r.json["feld"]), (409, "evc"))
+        self.assertIn("E-Mail geschickt", r.json["fehler"])
+        self.assertEqual([q["customer"] for q in aufrufe if q["verb"] == "addcustomer"], ["123456"])
+        self.assertEqual(A.lade_bestellungen(), [])
+        for _ in range(2):
+            self.kaufen()
+        self.assertIn("mehrere Kundennummern", self.kaufen().json["fehler"])   # hoechstens 3 am Tag
+        # bestaetigt -> kaufen -> bezahlt -> sofort gebucht
+        antworten["checkcustomer"] = ja(True)
+        A.versuche.clear()
+        b = self.kaufen().json["bestellung"]
+        self.assertTrue(self.kunde.get("/api/shop").json["automatisch"])
+        s = self.stripe["sitzungen"]["cs_0"]
+        self.assertTrue(A.zahlung_verbuchen({**s, "payment_status": "paid"}))
+        x = A.bestellung_finden(b["id"])
+        self.assertEqual((x["status"], x["evc"]["status"]), ("ERLEDIGT", "gebucht"))
+        buchungen = [q for q in aufrufe if q["verb"] == "addcustomeraccount"]
+        self.assertEqual([(q["customer"], q["credits"]) for q in buchungen], [("123456", "100")])
+        self.assertIn("100 WinOLS-Credits wurden auf deine WinOLS-Kundennummer 123456 gebucht", x["lieferung"])
+        self.assertTrue(any("sind gebucht" in m[1] for m in self.mails))
+        self.assertEqual(A.evc_buchen(b["id"]), "")   # nie doppelt
+        self.assertEqual(len([q for q in aufrufe if q["verb"] == "addcustomeraccount"]), 1)
+        self.assertFalse(A.zahlung_verbuchen({**s, "payment_status": "paid"}))
+        # EVC sagt eindeutig nein -> nichts gebucht, spaeter automatisch erneut versuchen
+        antworten["addcustomeraccount"] = {"success": False, "status": "FAIL", "message": "not a personal customer"}
+        b2 = self.kaufen(menge=1).json["bestellung"]
+        A.zahlung_verbuchen({**self.stripe["sitzungen"]["cs_1"], "payment_status": "paid"})
+        x = A.bestellung_finden(b2["id"])
+        self.assertEqual((x["status"], x["evc"]["status"], x["evc"]["meldung"]), ("BEZAHLT", "fehler", "not a personal customer"))
+        self.assertIn("nicht gebucht", html.unescape(a.get("/admin/shop").text))
+        antworten["addcustomeraccount"] = ja(210)
+        self.assertEqual(A.evc_nachbuchen(), 1)
+        self.assertEqual(A.bestellung_finden(b2["id"])["status"], "ERLEDIGT")
+        # keine Antwort -> unklar, nie automatisch wiederholen; Admin sieht nach und bucht bewusst nochmal
+        antworten["addcustomeraccount"] = TimeoutError("zu langsam")
+        b3 = self.kaufen(menge=1).json["bestellung"]
+        A.zahlung_verbuchen({**self.stripe["sitzungen"]["cs_2"], "payment_status": "paid"})
+        x = A.bestellung_finden(b3["id"])
+        self.assertEqual((x["status"], x["evc"]["status"]), ("BEZAHLT", "unklar"))
+        vorher = len(aufrufe)
+        self.assertEqual(A.evc_nachbuchen(), 0)
+        self.assertEqual(len(aufrufe), vorher)
+        seite = html.unescape(a.get("/admin/shop").text)
+        self.assertIn("Antwort unklar", seite)
+        self.assertNotIn("GeheimesApiKennwort1", seite)
+        r = html.unescape(a.post(f"/admin/shop/bestellung/{b3['id']}", data={"csrf": a.csrf, "aktion": "evc_verlauf"}, follow_redirects=True).text)
+        self.assertIn("letzte Buchungen bei Kundennummer 123456", r)
+        self.assertIn("60 → 160", r)
+        antworten["addcustomeraccount"] = ja(260)
+        r = html.unescape(a.post(f"/admin/shop/bestellung/{b3['id']}", data={"csrf": a.csrf, "aktion": "evc_nochmal"}, follow_redirects=True).text)
+        self.assertIn("Bitte zuerst bei EVC nachsehen", r)
+        self.assertEqual(A.bestellung_finden(b3["id"])["status"], "BEZAHLT")
+        r = html.unescape(a.post(f"/admin/shop/bestellung/{b3['id']}", data={"csrf": a.csrf, "aktion": "evc_nochmal", "geprueft": "1"},
+                                 follow_redirects=True).text)
+        self.assertIn("Über EVC gebucht", r)
+        self.assertEqual(A.bestellung_finden(b3["id"])["status"], "ERLEDIGT")
+        # EVC nicht erreichbar beim Bestellen: trotzdem bestellen lassen (Buchung wird nachgeholt)
+        antworten["checkevccustomer"] = OSError("weg")
+        self.assertEqual(self.kaufen(menge=1).status_code, 200)

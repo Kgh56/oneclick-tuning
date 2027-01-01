@@ -1445,7 +1445,10 @@ def bezahlen_starten(aid: str, zustimmung: bool) -> str:
 
 
 def zahlung_verbuchen(s: dict) -> bool:
-    """Stripe-Checkout-Session (bezahlt) dem Auftrag gutschreiben. Prueft Betrag und Waehrung."""
+    """Stripe-Checkout-Session (bezahlt) dem Auftrag gutschreiben. Prueft Betrag und Waehrung.
+    Sitzungen aus dem WinOLS-Shop (metadata "bestellung") gehen an die Bestellung."""
+    if (s.get("metadata") or {}).get("bestellung"):
+        return shop_zahlung_verbuchen(s)
     aid = (s.get("metadata") or {}).get("auftrag") or s.get("client_reference_id") or ""
     if s.get("payment_status") != "paid":
         return False
@@ -1803,7 +1806,14 @@ def admin_kunden():
                     if t.get("konto") == schluessel:
                         t["konto"] = f"gelöscht:{schluessel}"
                         speichere_ticket(t)
-            flash(f"Konto „{name}“ gelöscht. Aufträge und Tickets bleiben im Admin erhalten.")
+            with shop_sperre:
+                bestellungen = lade_bestellungen()
+                if any(b.get("konto") == schluessel for b in bestellungen):
+                    for b in bestellungen:
+                        if b.get("konto") == schluessel:
+                            b["konto"] = f"gelöscht:{schluessel}"
+                    json_speichern(BESTELLUNGEN_DATEI, bestellungen)
+            flash(f"Konto „{name}“ gelöscht. Aufträge, Tickets und Credit-Bestellungen bleiben im Admin erhalten.")
         return redirect(url_for("admin_kunden") + (f"#k-{schluessel}" if aktion != "loeschen" else ""))
     zahlen = {}
     for a in alle_auftraege():
@@ -1817,6 +1827,599 @@ def admin_kunden():
                      for s, k in lade_kunden().items()),
                     key=lambda k: k.get("seit", ""), reverse=True)
     return render_template("kunden.html", kunden=kunden, neues_passwort=session.pop("neues_passwort", None), euro=euro)
+
+
+
+# ---------------------------------------------------------------------------
+# WinOLS-Credits: GH-MAPPING verkauft als WinOLS-Reseller Credits. Kunden kaufen ein Credit-Paket im Portal
+# (mit ihrer WinOLS-Kundennummer), zahlen ueber Stripe - ist Stripe nicht eingerichtet, verbucht der Admin die
+# Zahlung von Hand. Danach bucht der Admin die Credits auf das WinOLS-Konto des Kunden und markiert die Bestellung
+# als erledigt; mit den Credits kauft der Kunde in WinOLS Projekte bei GH-MAPPING. Pakete: shop.json,
+# Bestellungen: bestellungen.json.
+# ---------------------------------------------------------------------------
+SHOP_DATEI = BASE / "shop.json"
+BESTELLUNGEN_DATEI = BASE / "bestellungen.json"
+shop_sperre = threading.Lock()
+SHOP_ARTEN = {"credits": "WinOLS-Credits"}
+SHOP_ANGABE = "WinOLS-Kundennummer"
+KUNDENNUMMER = re.compile(r"\d{3,12}")   # EVC-Kundennummer (wie die Anmeldung bei evc.de)
+BESTELL_STATUS = {"OFFEN": "Bezahlung offen", "BEZAHLT": "Bezahlt – in Bearbeitung", "ERLEDIGT": "Erledigt", "STORNIERT": "Storniert"}
+SHOP_ZUSTIMMUNG_TEXT = ("Ich habe die AGB gelesen und akzeptiere sie. Ich verlange ausdrücklich, dass ihr vor Ablauf der Widerrufsfrist "
+                        "mit der Ausführung beginnt. Mir ist bekannt, dass ich mit Beginn der Ausführung mein Widerrufsrecht verliere.")
+
+
+def shop_produkte(nur_aktiv: bool = False) -> list:
+    try:
+        liste = json.loads(SHOP_DATEI.read_text()) if SHOP_DATEI.exists() else []
+    except (OSError, ValueError):
+        liste = []
+    liste = [p for p in liste if isinstance(p, dict) and p.get("id")]
+    return [p for p in liste if p.get("aktiv")] if nur_aktiv else liste
+
+
+def shop_produkt(pid: str):
+    return next((p for p in shop_produkte() if p["id"] == pid), None)
+
+
+def produkt_aus_formular(form, alt: dict = None) -> dict:
+    """Credit-Paket aus dem Admin-Formular pruefen. Wirft ValueError mit verstaendlicher Meldung."""
+    try:
+        credits = int(str(form.get("credits") or "").replace(".", "").strip())
+    except ValueError:
+        credits = 0
+    if not 1 <= credits <= 1_000_000:
+        raise ValueError("Bitte die Anzahl Credits eingeben, z. B. 50.")
+    name = " ".join(str(form.get("name") or "").split())[:60] or f"{credits} WinOLS-Credits"
+    preis = cent_aus(form.get("preis") or "")
+    if preis <= 0:
+        raise ValueError("Bitte einen Preis größer als 0 € eingeben.")
+    try:
+        menge = max(1, min(50, int(form.get("max_menge") or 10)))
+    except ValueError:
+        menge = 10
+    return {**(alt or {}), "id": (alt or {}).get("id") or secrets.token_hex(5), "name": name, "art": "credits", "credits": credits,
+            "preis": preis, "beschreibung": str(form.get("beschreibung") or "").strip()[:500], "angabe": SHOP_ANGABE,
+            "angabe_pflicht": True, "max_menge": menge, "aktiv": form.get("aktiv") == "1"}
+
+
+def lade_bestellungen() -> list:
+    try:
+        return json.loads(BESTELLUNGEN_DATEI.read_text()) if BESTELLUNGEN_DATEI.exists() else []
+    except (OSError, ValueError):
+        return []
+
+
+def bestellung_finden(bid: str):
+    return next((b for b in lade_bestellungen() if b.get("id") == bid), None)
+
+
+def bestellung_aendern(bid: str, **neu) -> dict:
+    """Eine Bestellung aktualisieren (Aufrufer haelt shop_sperre). -> neue Bestellung"""
+    alle = lade_bestellungen()
+    b = next((x for x in alle if x.get("id") == bid), None)
+    if b is None:
+        raise Abgelehnt("Bestellung nicht gefunden.")
+    b.update(neu)
+    json_speichern(BESTELLUNGEN_DATEI, alle)
+    return b
+
+
+def shop_eigene(bid: str) -> dict:
+    """Bestellung des angemeldeten Kunden (404 bei fremden)."""
+    b = bestellung_finden(bid)
+    if b is None or (g.konto is not None and b.get("konto") != g.konto):
+        abort(404)
+    return b
+
+
+def api_produkt(p: dict) -> dict:
+    return {"id": p["id"], "name": p["name"], "art": "credits", "credits": p.get("credits", 0), "preis": p["preis"],
+            "preis_text": euro(p["preis"]), "beschreibung": p.get("beschreibung", ""), "angabe": SHOP_ANGABE,
+            "angabe_pflicht": True, "max_menge": p.get("max_menge", 10)}
+
+
+def api_bestellung(b: dict) -> dict:
+    return {"id": b["id"], "nr": b["id"][:8].upper(), "zeit": b["zeit"], "produkt": b["produkt_name"], "art": b.get("art", "sonstiges"),
+            "menge": b["menge"], "credits": b.get("credits_gesamt", 0), "preis": b["preis"], "summe": b["summe"], "summe_text": euro(b["summe"]),
+            "status": b["status"], "status_text": BESTELL_STATUS[b["status"]], "angabe_titel": b.get("angabe_titel", ""),
+            "angabe": b.get("angabe", ""), "lieferung": b.get("lieferung", ""), "grund": b.get("grund", ""),
+            "online_zahlen": b["status"] == "OFFEN" and zahlung_aktiv(),
+            "automatisch": b["status"] == "BEZAHLT" and evc_auto() and (b.get("evc") or {}).get("status") in (None, "laeuft")}
+
+
+def shop_checkout(b: dict) -> str:
+    """Stripe-Bezahlseite fuer eine Bestellung -> URL (eine noch offene Seite wird weiterverwendet)."""
+    if b.get("stripe_session"):
+        s = stripe_anfrage("GET", f"/checkout/sessions/{b['stripe_session']}")
+        if s.get("payment_status") == "paid":
+            zahlung_verbuchen(s)
+            raise Abgelehnt("Schon bezahlt – danke! Wir kümmern uns um deine Bestellung.")
+        if s.get("status") == "open" and s.get("amount_total") == b["summe"]:
+            return s["url"]
+    basis = basis_adresse()
+    s = stripe_anfrage("POST", "/checkout/sessions", [
+        ("mode", "payment"),
+        ("locale", "de"),
+        ("success_url", f"{basis}/?shop_bezahlt={b['id']}"),
+        ("cancel_url", f"{basis}/?shop_abgebrochen={b['id']}"),
+        ("client_reference_id", f"shop-{b['id']}"),
+        ("metadata[bestellung]", b["id"]),
+        ("payment_intent_data[metadata][bestellung]", b["id"]),
+        ("line_items[0][quantity]", str(b["menge"])),
+        ("line_items[0][price_data][currency]", "eur"),
+        ("line_items[0][price_data][unit_amount]", str(b["preis"])),
+        ("line_items[0][price_data][product_data][name]", b["produkt_name"]),
+        ("line_items[0][price_data][product_data][description]", f"WinOLS-Credits · Bestellung {b['id'][:8].upper()}"),
+        ("invoice_creation[enabled]", "true"),   # Rechnung per E-Mail von Stripe
+    ])
+    with shop_sperre:
+        bestellung_aendern(b["id"], stripe_session=s["id"])
+    return s["url"]
+
+
+def shop_zahlung_verbuchen(s: dict) -> bool:
+    """Bezahlte Stripe-Sitzung einer Bestellung gutschreiben. Prueft Betrag und Waehrung."""
+    bid = (s.get("metadata") or {}).get("bestellung") or ""
+    if s.get("payment_status") != "paid":
+        return False
+    with shop_sperre:
+        b = bestellung_finden(bid)
+        if b is None or b["status"] != "OFFEN":
+            return False
+        if s.get("currency") != "eur" or s.get("amount_total") != b["summe"]:
+            print(f"Zahlung passt nicht zur Bestellung {bid}: {s.get('amount_total')} {s.get('currency')}", file=sys.stderr)
+            return False
+        b = bestellung_aendern(bid, status="BEZAHLT", bezahlt_am=datetime.now().isoformat(timespec="seconds"),
+                               betrag=s["amount_total"], zahlung_id=s.get("payment_intent") or s.get("id"), stripe_session=s.get("id"))
+    shop_nach_zahlung(b)
+    return True
+
+
+def shop_nach_zahlung(b: dict):
+    """Umsatz buchen; dann Credits automatisch ueber EVC buchen - oder Admin (Telegram) und Kunde (E-Mail) informieren."""
+    umsatz_eintrag_buchen({"id": f"shop:{b['id']}", "am": b["bezahlt_am"], "betrag": b["betrag"], "option": "",
+                           "name": "WinOLS-Credits", "konto": b.get("konto") or "", "typ": "shop"})
+    if evc_auto():
+        evc_starten(b["id"])
+        return
+    def melden():
+        chat = lade_config().get("telegram_chat_id")
+        if chat:
+            telegram_api("sendMessage", {"chat_id": chat, "parse_mode": "HTML", "text":
+                         f"🛒 <b>WinOLS-Credits bezahlt:</b> {b['menge']} × {html.escape(b['produkt_name'])} = "
+                         f"{b.get('credits_gesamt', 0)} Credits – {euro(b['betrag'])}\n"
+                         f"Bitte buchen und im Admin unter „WinOLS-Credits“ als erledigt markieren."})
+    threading.Thread(target=melden, daemon=True).start()
+    shop_zahlung_mailen(b)
+
+
+def shop_zahlung_mailen(b: dict):
+    if b.get("konto"):
+        mail_im_hintergrund(b["konto"], f"Danke für deine Bestellung: {b.get('credits_gesamt', 0)} WinOLS-Credits",
+                            f"Hallo,\n\nwir haben deine Zahlung erhalten und buchen dir jetzt {b.get('credits_gesamt', 0)} WinOLS-Credits "
+                            f"auf deine WinOLS-Kundennummer {b.get('angabe', '')}. Sobald sie gebucht sind, bekommst du eine E-Mail – "
+                            f"dann kannst du damit in WinOLS Projekte bei uns kaufen.\n\n"
+                            f"Den Stand siehst du jederzeit auf {kunden_adresse()} → „WinOLS Credits“.",
+                            titel="Zahlung erhalten ✓", box=f"{b.get('credits_gesamt', 0)} WinOLS-Credits",
+                            box_unter=f"{euro(b['betrag'])} · Bestellung {b['id'][:8].upper()}")
+
+
+def shop_stripe_pruefen(b: dict) -> dict:
+    """Bei Stripe nachfragen, ob eine offene Bestellung bezahlt ist (falls der Webhook fehlt)."""
+    sid = b.get("stripe_session")
+    schluessel = f"shop:{b['id']}"
+    if b["status"] != "OFFEN" or not sid or not zahlung_aktiv() or time.time() - _stripe_zuletzt.get(schluessel, 0) < 5:
+        return b
+    _stripe_zuletzt[schluessel] = time.time()
+    try:
+        zahlung_verbuchen(stripe_anfrage("GET", f"/checkout/sessions/{sid}"))
+    except RuntimeError as e:
+        print(f"Stripe-Prüfung (Bestellung {b['id']}): {e}", file=sys.stderr)
+    return bestellung_finden(b["id"]) or b
+
+
+@app.route("/api/shop")
+@konto_noetig
+def api_shop():
+    eigene = [b for b in lade_bestellungen() if g.konto is not None and b.get("konto") == g.konto]
+    eigene = [shop_stripe_pruefen(b) for b in eigene]
+    return jsonify(produkte=[api_produkt(p) for p in shop_produkte(nur_aktiv=True)], zahlung_aktiv=zahlung_aktiv(), automatisch=evc_auto(),
+                   bestellungen=[api_bestellung(b) for b in sorted(eigene, key=lambda b: b["zeit"], reverse=True)])
+
+
+@app.route("/api/shop/bestellen", methods=["POST"])
+@konto_noetig
+def api_shop_bestellen():
+    daten = request.get_json(silent=True) or {}
+    p = shop_produkt(str(daten.get("produkt") or ""))
+    if p is None or not p.get("aktiv"):
+        return jsonify(fehler="Dieses Produkt gibt es gerade nicht mehr. Bitte die Seite neu laden."), 422
+    if g.konto is None:
+        return jsonify(fehler="Bestellen geht nur mit einem Kundenkonto."), 422
+    try:
+        menge = int(daten.get("menge") or 1)
+    except (TypeError, ValueError):
+        menge = 0
+    if not 1 <= menge <= p.get("max_menge", 10):
+        return jsonify(fehler=f"Bitte eine Menge von 1 bis {p.get('max_menge', 10)} wählen."), 422
+    angabe = re.sub(r"\s+", "", str(daten.get("angabe") or ""))[:40]
+    if not KUNDENNUMMER.fullmatch(angabe):
+        return jsonify(fehler="Bitte deine WinOLS-Kundennummer eintragen – darauf buchen wir die Credits.", feld="angabe"), 422
+    if daten.get("zustimmung") is not True:
+        return jsonify(fehler="Bitte bestätige vorher die AGB und den Hinweis zum Widerrufsrecht."), 422
+    if zu_viele("shop", 20, 3600):
+        return jsonify(fehler="Zu viele Bestellungen in kurzer Zeit. Bitte später nochmal."), 429
+    merken("shop")
+    problem = evc_kunde_pruefen(angabe)
+    if problem:
+        return jsonify(fehler=problem[0], feld=problem[1]), 409 if problem[1] == "evc" else 422
+    jetzt = datetime.now().isoformat(timespec="seconds")
+    b = {"id": secrets.token_hex(8), "zeit": jetzt, "konto": g.konto, "produkt_id": p["id"], "produkt_name": p["name"],
+         "art": "credits", "menge": menge, "credits": p.get("credits", 0), "credits_gesamt": p.get("credits", 0) * menge,
+         "preis": p["preis"], "summe": p["preis"] * menge, "status": "OFFEN", "angabe_titel": SHOP_ANGABE, "angabe": angabe, "nachricht": str(daten.get("nachricht") or "").strip()[:500],
+         "zustimmung": jetzt, "zustimmung_text": SHOP_ZUSTIMMUNG_TEXT}
+    with shop_sperre:
+        alle = lade_bestellungen()
+        alle.append(b)
+        json_speichern(BESTELLUNGEN_DATEI, alle)
+    url = ""
+    if zahlung_aktiv():
+        try:
+            url = shop_checkout(b)
+        except (RuntimeError, Abgelehnt) as e:
+            print(f"Shop-Bezahlseite ({b['id']}): {e}", file=sys.stderr)
+            return jsonify(fehler="Die Bezahlseite ist gerade nicht erreichbar. Deine Bestellung ist gespeichert – "
+                                  "du kannst sie gleich unter „Meine Bestellungen“ bezahlen.",
+                           bestellung=api_bestellung(bestellung_finden(b["id"]) or b)), 502
+    else:   # ohne Online-Bezahlung: Admin meldet sich mit den Zahlungsdaten
+        def melden():
+            chat = lade_config().get("telegram_chat_id")
+            if chat:
+                telegram_api("sendMessage", {"chat_id": chat, "parse_mode": "HTML", "text":
+                             f"🛒 <b>WinOLS-Credits bestellt (Zahlung offen):</b> {menge} × {html.escape(p['name'])} – {euro(b['summe'])}"})
+        threading.Thread(target=melden, daemon=True).start()
+    return jsonify(bestellung=api_bestellung(bestellung_finden(b["id"]) or b), url=url)
+
+
+@app.route("/api/shop/<bid>")
+@konto_noetig
+def api_shop_bestellung(bid):
+    return jsonify(api_bestellung(shop_stripe_pruefen(shop_eigene(bid))))
+
+
+@app.route("/api/shop/<bid>/bezahlen", methods=["POST"])
+@konto_noetig
+def api_shop_bezahlen(bid):
+    b = shop_eigene(bid)
+    if b["status"] != "OFFEN" or not zahlung_aktiv():
+        return jsonify(fehler="Für diese Bestellung ist online nichts zu bezahlen."), 422
+    if (request.get_json(silent=True) or {}).get("zustimmung") is not True:
+        return jsonify(fehler="Bitte bestätige vorher die AGB und den Hinweis zum Widerrufsrecht."), 422
+    if zu_viele("bezahlen", 20, 3600):
+        return jsonify(fehler="Zu viele Versuche. Bitte später nochmal."), 429
+    merken("bezahlen")
+    try:
+        url = shop_checkout(b)
+    except Abgelehnt as e:
+        return jsonify(fehler=str(e)), 422
+    except RuntimeError as e:
+        print(f"Shop-Bezahlseite ({bid}): {e}", file=sys.stderr)
+        return jsonify(fehler="Die Bezahlseite ist gerade nicht erreichbar. Bitte gleich nochmal versuchen."), 502
+    with shop_sperre:
+        bestellung_aendern(bid, zustimmung=datetime.now().isoformat(timespec="seconds"), zustimmung_text=SHOP_ZUSTIMMUNG_TEXT)
+    return jsonify(url=url)
+
+
+@app.route("/api/shop/<bid>/zurueckziehen", methods=["POST"])
+@konto_noetig
+def api_shop_zurueckziehen(bid):
+    """Der Kunde zieht eine noch nicht bezahlte Bestellung zurueck."""
+    b = shop_stripe_pruefen(shop_eigene(bid))
+    with shop_sperre:
+        b = bestellung_finden(bid)
+        if b["status"] != "OFFEN":
+            return jsonify(fehler="Die Bestellung ist schon bezahlt – schreib uns im Support, wir helfen dir."), 422
+        b = bestellung_aendern(bid, status="STORNIERT", grund="Von dir zurückgezogen.", storniert_am=datetime.now().isoformat(timespec="seconds"))
+    return jsonify(api_bestellung(b))
+
+
+
+# ---------- EVC-Reseller-API: Credits nach der Zahlung automatisch buchen ----------
+# Doku: evc.de -> Konto -> Reseller -> Webshop Integration (API). Zugang (API-ID, EVC-Kontonummer, API-Kennwort)
+# nur in Admin -> Einstellungen, nie im Code. Credits bucht EVC nur fuer "persoenliche Kunden" des Resellers;
+# neue Kunden traegt addcustomer ein, EVC schickt ihnen dann eine E-Mail zur Bestaetigung.
+EVC_API = "https://services.evc.de/services/api_resellercredits2.asp"
+EVC_NEU_PRO_TAG = 3          # so viele neue EVC-Kundennummern darf ein Kundenkonto am Tag eintragen lassen
+EVC_NACHBUCHEN = 36          # eindeutig fehlgeschlagene Buchungen: so oft erneut versuchen (alle 10 Minuten)
+evc_neu_versuche = {}
+
+
+class EvcFehler(Exception):
+    """EVC hat eindeutig geantwortet, dass es nicht geklappt hat - es wurde nichts geaendert."""
+
+
+def evc_zugang() -> dict:
+    c = lade_config()
+    z = {"apiid": c.get("evc_apiid", ""), "username": c.get("evc_nutzer", ""), "password": c.get("evc_passwort", "")}
+    return z if all(z.values()) else {}
+
+
+def evc_auto() -> bool:
+    return bool(evc_zugang()) and lade_config().get("evc_auto") is True
+
+
+def evc_http(url: str) -> str:
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "OneClick"}), timeout=20) as r:
+        return r.read(500_000).decode("utf-8", "replace")
+
+
+def evc_wert(verb: str, **werte):
+    """Ein Aufruf der EVC-API -> (value, message) aus "data" (bei Listen: (Liste, "")).
+    EvcFehler: EVC sagt eindeutig "fehlgeschlagen" (success false). RuntimeError: keine oder unklare Antwort."""
+    z = evc_zugang()
+    if not z:
+        raise EvcFehler("Der EVC-Zugang ist noch nicht eingerichtet (Einstellungen → WinOLS-Credits automatisch buchen).")
+    url = EVC_API + "?" + urllib.parse.urlencode({**z, "verb": verb, **{k: str(v) for k, v in werte.items()}, "bPureJson": "1"})
+    try:
+        roh = evc_http(url)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"EVC antwortet mit Fehler {e.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        raise RuntimeError("EVC ist gerade nicht erreichbar") from None   # ohne Adresse - darin steht das Kennwort
+    try:
+        d = json.loads(roh)
+    except ValueError:
+        raise RuntimeError("EVC hat unerwartet geantwortet") from None
+    if not isinstance(d, dict) or not isinstance(d.get("success"), bool):
+        raise RuntimeError("EVC hat unerwartet geantwortet")
+    if not d["success"]:
+        raise EvcFehler(str(d.get("message") or "fehlgeschlagen")[:200])
+    daten = d.get("data")
+    if isinstance(daten, dict):
+        return daten.get("value"), str(daten.get("message") or "")[:200]
+    return daten, ""
+
+
+def evc_kunde_pruefen(nummer: str):
+    """Vor dem Bezahlen: gibt es die Kundennummer bei EVC, und ist sie unser persoenlicher Kunde?
+    -> None (passt - oder EVC gerade nicht erreichbar) oder (Fehlertext fuer den Kunden, Feld)."""
+    if not evc_zugang():
+        return None
+    try:
+        wert, _ = evc_wert("checkevccustomer", customer=nummer)
+        if wert is False:
+            return ("Diese WinOLS-Kundennummer kennt EVC nicht. Bitte genau prüfen – es ist deine Kundennummer bei EVC "
+                    "(die, mit der du dich auf evc.de anmeldest).", "angabe")
+        wert, _ = evc_wert("checkcustomer", customer=nummer)
+        if wert is not False:
+            return None
+        jetzt = time.time()
+        liste = [t for t in evc_neu_versuche.get(g.konto or "", []) if jetzt - t < 86400]
+        if len(liste) >= EVC_NEU_PRO_TAG:
+            return ("Du hast heute schon mehrere Kundennummern eingetragen. Bitte bestätige die E-Mail von EVC "
+                    "oder schreib uns im Support.", "evc")
+        evc_neu_versuche[g.konto or ""] = liste + [jetzt]
+        try:
+            evc_wert("addcustomer", customer=nummer)
+        except EvcFehler as e:   # z. B. schon eingetragen, aber noch nicht bestaetigt
+            print(f"EVC addcustomer: {e}", file=sys.stderr)
+        return ("Fast geschafft: EVC hat dir gerade eine E-Mail geschickt. Bitte bestätige darin, dass wir dir "
+                "Credits buchen dürfen – danach hier nochmal auf „Weiter zur Bezahlung“ klicken.", "evc")
+    except (EvcFehler, RuntimeError) as e:   # EVC nicht erreichbar: trotzdem bestellen lassen, Buchung wird nachgeholt
+        print(f"EVC-Prüfung: {e}", file=sys.stderr)
+        return None
+
+
+def evc_starten(bid: str):
+    threading.Thread(target=evc_buchen, args=(bid,), daemon=True).start()
+
+
+def evc_buchen(bid: str, wer: str = "automatisch") -> str:
+    """Credits einer bezahlten Bestellung ueber EVC gutschreiben - nie doppelt.
+    -> "gebucht", "fehler" (EVC sagt eindeutig nein, nichts gebucht), "unklar" (keine Antwort) oder "" (nichts zu tun)."""
+    jetzt = datetime.now().isoformat(timespec="seconds")
+    with shop_sperre:
+        b = bestellung_finden(bid)
+        e = (b or {}).get("evc") or {}
+        if not b or b["status"] != "BEZAHLT" or e.get("status") in ("laeuft", "gebucht", "unklar"):
+            return ""
+        b = bestellung_aendern(bid, evc={**e, "status": "laeuft", "zeit": jetzt, "versuche": e.get("versuche", 0) + 1})
+    try:
+        wert, meldung = evc_wert("addcustomeraccount", customer=b["angabe"], credits=b["credits_gesamt"])
+        ergebnis = "fehler" if wert is False else "gebucht"
+        text = meldung or (f"neuer Stand bei EVC: {wert}" if isinstance(wert, (int, float)) and not isinstance(wert, bool) else "")
+    except EvcFehler as x:
+        ergebnis, text = "fehler", str(x)
+    except RuntimeError as x:
+        ergebnis, text = "unklar", str(x)
+    jetzt = datetime.now().isoformat(timespec="seconds")
+    with shop_sperre:
+        e = {**(bestellung_finden(bid).get("evc") or {}), "status": ergebnis, "meldung": text[:200], "zeit": jetzt}
+        neu = {"evc": e}
+        if ergebnis == "gebucht":
+            neu.update(status="ERLEDIGT", erledigt_am=jetzt, erledigt_von=wer, lieferung=shop_lieferung_vorschlag(b))
+        b = bestellung_aendern(bid, **neu)
+    chat = lade_config().get("telegram_chat_id")
+    kurz = f"{b['credits_gesamt']} Credits ({b['menge']} × {html.escape(b['produkt_name'])}, {euro(b.get('betrag') or b['summe'])})"
+    if ergebnis == "gebucht":
+        shop_erledigt_mailen(b)
+        nachricht = f"✅ <b>WinOLS-Credits automatisch gebucht:</b> {kurz}"
+    elif ergebnis == "fehler":
+        nachricht = (f"⚠️ <b>Credits nicht gebucht:</b> {kurz}\nEVC: {html.escape(text)}\n"
+                     f"Wird automatisch erneut versucht – oder im Admin unter „WinOLS-Credits“ von Hand erledigen.")
+    else:
+        nachricht = (f"⚠️ <b>EVC hat nicht geantwortet:</b> {kurz}\nBitte im Admin unter „WinOLS-Credits“ bei EVC nachsehen, "
+                     f"ob die Credits gebucht sind – es wird nicht automatisch erneut gebucht.")
+    if ergebnis != "gebucht" and e.get("versuche", 1) == 1:
+        shop_zahlung_mailen(b)   # der Kunde weiss, dass die Zahlung da ist
+    if chat and (ergebnis != "fehler" or e.get("versuche", 1) == 1):
+        threading.Thread(target=telegram_api, args=("sendMessage", {"chat_id": chat, "parse_mode": "HTML", "text": nachricht}),
+                         daemon=True).start()
+    return ergebnis
+
+
+def evc_nachbuchen() -> int:
+    """Eindeutig fehlgeschlagene Buchungen erneut versuchen (z. B. Kunde hat die EVC-Mail inzwischen bestaetigt)
+    und bezahlte Bestellungen buchen, die noch nie versucht wurden (z. B. Neustart direkt nach der Zahlung).
+    "unklar" wird nie automatisch wiederholt."""
+    if not evc_auto():
+        return 0
+    n = 0
+    grenze = (datetime.now() - timedelta(minutes=2)).isoformat(timespec="seconds")
+    for b in lade_bestellungen():
+        e = b.get("evc") or {}
+        if b.get("status") != "BEZAHLT":
+            continue
+        if (e.get("status") == "fehler" and e.get("versuche", 0) < EVC_NACHBUCHEN) or (not e and (b.get("bezahlt_am") or "") < grenze):
+            evc_buchen(b["id"])
+            n += 1
+    return n
+
+
+def evc_schleife():
+    while True:
+        time.sleep(600)
+        try:
+            evc_nachbuchen()
+        except Exception as e:   # Hintergrund darf nie sterben
+            print(f"EVC-Nachbuchen: {e}", file=sys.stderr)
+
+
+# ---------- Admin ----------
+
+@app.route("/admin/shop", methods=["GET", "POST"])
+@admin_noetig
+def admin_shop():
+    if request.method == "POST":
+        aktion, pid = request.form.get("aktion"), request.form.get("id", "")
+        with shop_sperre:
+            produkte = shop_produkte()
+            alt = next((p for p in produkte if p["id"] == pid), None) if pid else None
+            try:
+                if aktion == "produkt":
+                    if pid and alt is None:
+                        abort(404)
+                    neu = produkt_aus_formular(request.form, alt)
+                    produkte = [neu if p["id"] == neu["id"] else p for p in produkte] if alt else produkte + [neu]
+                    flash(f"„{neu['name']}“ {'gespeichert' if alt else 'angelegt'}{'' if neu['aktiv'] else ' (ausgeblendet – Kunden sehen es noch nicht)'}.")
+                elif aktion == "loeschen" and alt:
+                    produkte = [p for p in produkte if p["id"] != pid]
+                    flash(f"„{alt['name']}“ gelöscht. Bestehende Bestellungen bleiben erhalten.")
+                elif aktion in ("hoch", "runter") and alt:
+                    i = produkte.index(alt)
+                    j = i - 1 if aktion == "hoch" else i + 1
+                    if 0 <= j < len(produkte):
+                        produkte[i], produkte[j] = produkte[j], produkte[i]
+                else:
+                    abort(400)
+                json_speichern(SHOP_DATEI, produkte)
+            except ValueError as e:
+                flash(str(e))
+        return redirect(url_for("admin_shop") + "#produkte")
+    alle = sorted(lade_bestellungen(), key=lambda b: b["zeit"], reverse=True)
+    offen = [b for b in alle if b["status"] == "BEZAHLT"]
+    return render_template("shop.html", titel="WinOLS-Credits", produkte=shop_produkte(), arten=SHOP_ARTEN, zu_erledigen=offen,
+                           unbezahlt=[b for b in alle if b["status"] == "OFFEN"],
+                           fertig=[b for b in alle if b["status"] in ("ERLEDIGT", "STORNIERT")][:60],
+                           status_text=BESTELL_STATUS, euro=euro, zahlung=zahlung_aktiv(), standard_angabe=SHOP_ANGABE,
+                           evc_zugang=bool(evc_zugang()), evc_auto=evc_auto(),
+                           evc_alt=(datetime.now() - timedelta(minutes=2)).isoformat(timespec="seconds"),
+                           vorschlag=shop_lieferung_vorschlag)
+
+
+def shop_erledigt_mailen(b: dict):
+    if b.get("konto"):
+        mail_im_hintergrund(b["konto"], f"Deine WinOLS-Credits sind gebucht: {b.get('credits_gesamt', 0)} Credits",
+                            f"Hallo,\n\ndeine Bestellung ist erledigt:\n\n{b['lieferung']}\n\n"
+                            f"Die Details findest du auf {kunden_adresse()} → „WinOLS Credits“.",
+                            titel="Credits gebucht ✓", box=f"{b.get('credits_gesamt', 0)} WinOLS-Credits",
+                            box_unter=f"Bestellung {b['id'][:8].upper()}")
+
+
+def shop_lieferung_vorschlag(b: dict) -> str:
+    return (f"{b.get('credits_gesamt', 0)} WinOLS-Credits wurden auf deine WinOLS-Kundennummer {b.get('angabe', '')} gebucht. "
+            f"Du kannst sie jetzt in WinOLS für Projekte bei uns einsetzen.")
+
+
+@app.route("/admin/shop/bestellung/<bid>", methods=["POST"])
+@admin_noetig
+def admin_shop_bestellung(bid):
+    aktion = request.form.get("aktion")
+    jetzt = datetime.now().isoformat(timespec="seconds")
+    mail = None
+    with shop_sperre:
+        b = bestellung_finden(bid)
+        if b is None:
+            abort(404)
+        if aktion == "bezahlt" and b["status"] == "OFFEN":   # z. B. Ueberweisung oder bar
+            b = bestellung_aendern(bid, status="BEZAHLT", bezahlt_am=jetzt, betrag=b["summe"], zahlung_id="von Hand verbucht",
+                                   bezahlt_von=session["benutzer"])
+            flash("Zahlung verbucht. " + ("Die Credits werden jetzt automatisch über EVC gebucht." if evc_auto()
+                                          else "Jetzt die Credits buchen und danach als erledigt markieren."))
+            mail = "bezahlt"
+        elif aktion in ("evc_buchen", "evc_nochmal") and b["status"] == "BEZAHLT" and evc_zugang():
+            e = b.get("evc") or {}
+            alt_laeuft = e.get("status") == "laeuft" and e.get("zeit", "") < (datetime.now() - timedelta(minutes=2)).isoformat(timespec="seconds")
+            if e.get("status") in ("unklar",) or alt_laeuft:
+                if aktion != "evc_nochmal" or request.form.get("geprueft") != "1":
+                    flash("Bitte zuerst bei EVC nachsehen, ob die Credits schon gebucht sind, und das Häkchen setzen.")
+                    return redirect(url_for("admin_shop"))
+                bestellung_aendern(bid, evc={**e, "status": "fehler"})
+            elif e.get("status") not in (None, "fehler"):
+                flash("Das läuft gerade schon.")
+                return redirect(url_for("admin_shop"))
+            mail = "evc"
+        elif aktion == "evc_verlauf" and evc_zugang():
+            mail = "evc_verlauf"
+        elif aktion == "erledigt" and b["status"] == "BEZAHLT":
+            text = str(request.form.get("lieferung") or "").strip()[:1000] or shop_lieferung_vorschlag(b)
+            b = bestellung_aendern(bid, status="ERLEDIGT", erledigt_am=jetzt, lieferung=text, erledigt_von=session["benutzer"],
+                                   evc={**(b.get("evc") or {}), "status": "von Hand"})
+            flash("Erledigt – der Kunde bekommt Bescheid.")
+            mail = "erledigt"
+        elif aktion == "storno" and b["status"] in ("OFFEN", "BEZAHLT"):
+            if b["status"] == "BEZAHLT" and request.form.get("erstattet") != "1":
+                flash("Die Bestellung ist schon bezahlt: Bitte zuerst das Geld erstatten (bei Stripe unter Zahlungen → "
+                      "„Erstatten“) und dann das Häkchen setzen.")
+                return redirect(url_for("admin_shop"))
+            war_bezahlt = b["status"] == "BEZAHLT"
+            b = bestellung_aendern(bid, status="STORNIERT", storniert_am=jetzt, grund=str(request.form.get("grund") or "").strip()[:300],
+                                   erstattet=war_bezahlt)
+            if war_bezahlt:
+                umsatz_stornieren(f"shop:{bid}")
+            flash("Bestellung storniert." + (" Der Umsatz ist herausgerechnet." if war_bezahlt else ""))
+            mail = "storno"
+        else:
+            flash("Das geht bei dieser Bestellung nicht (mehr).")
+    if mail == "evc":
+        ergebnis = evc_buchen(bid, wer=session["benutzer"])
+        x = (bestellung_finden(bid).get("evc") or {})
+        flash({"gebucht": "✓ Über EVC gebucht – der Kunde bekommt Bescheid.",
+               "fehler": f"EVC hat nicht gebucht: {x.get('meldung') or 'ohne Begründung'}",
+               "unklar": f"Keine klare Antwort von EVC ({x.get('meldung')}). Bitte bei EVC nachsehen, bevor du es nochmal versuchst."}
+              .get(ergebnis, "Nichts zu tun."))
+    elif mail == "evc_verlauf":
+        try:
+            liste, _ = evc_wert("getrecentaccountchanges", lastndays=30, customer=b["angabe"])
+            zeilen = [f"{x.get('Date', '')[:16].replace('T', ' ')}: {x.get('CreditsBefore')} → {x.get('CreditsAfter')} ({x.get('Description') or x.get('Filename') or ''})"
+                      for x in (liste if isinstance(liste, list) else [])[:6]]
+            flash(f"EVC – letzte Buchungen bei Kundennummer {b['angabe']}: " + (" · ".join(zeilen) if zeilen else "keine in den letzten 30 Tagen."))
+        except (EvcFehler, RuntimeError) as e:
+            flash(f"EVC-Abfrage fehlgeschlagen: {e}")
+    elif mail == "bezahlt":
+        shop_nach_zahlung(b)
+    elif mail == "erledigt":
+        shop_erledigt_mailen(b)
+    elif mail == "storno" and b.get("konto"):
+        grund = f"\nGrund: {b['grund']}" if b.get("grund") else ""
+        erst = "\nDas Geld haben wir dir erstattet – je nach Zahlart ist es in ein paar Tagen wieder auf deinem Konto." if b.get("erstattet") else ""
+        mail_im_hintergrund(b["konto"], f"Deine Bestellung wurde storniert: {b['produkt_name']}",
+                            f"Hallo,\n\ndeine Bestellung über {b.get('credits_gesamt', 0)} WinOLS-Credits ({b['menge']} × {b['produkt_name']}) "
+                            f"wurde storniert.{grund}{erst}\n\n"
+                            f"Bei Fragen öffne auf {kunden_adresse()} unter „Support“ ein Ticket.",
+                            titel="Bestellung storniert", box=f"{b['menge']} × {b['produkt_name']}",
+                            box_unter=f"Grund: {b['grund']}" if b.get("grund") else f"Bestellung {b['id'][:8].upper()}")
+    return redirect(url_for("admin_shop"))
 
 
 # ---------------------------------------------------------------------------
@@ -2076,8 +2679,9 @@ def api_preise():
     liste = [{"key": k, "name": namen[k], "preis": p.get(k, 0) if zahlung else 0, "original": k == oneclick.ORIGINAL,
               "mappack": k == oneclick.MAPPACK}
              for k in [*oneclick.optionen(), oneclick.ORIGINAL, oneclick.MAPPACK]]
-    stand = hashlib.sha1(json.dumps([liste, zahlung], sort_keys=True).encode()).hexdigest()[:12]
-    antwort = jsonify(liste=liste, zahlung_aktiv=zahlung, stand=stand)
+    shop = [{"id": p["id"], "name": p["name"], "preis": p["preis"], "credits": p.get("credits", 0)} for p in shop_produkte(nur_aktiv=True)]
+    stand = hashlib.sha1(json.dumps([liste, zahlung, shop], sort_keys=True).encode()).hexdigest()[:12]
+    antwort = jsonify(liste=liste, zahlung_aktiv=zahlung, stand=stand, shop=shop)
     antwort.headers["Cache-Control"] = "no-store"
     return antwort
 
@@ -2333,11 +2937,26 @@ def umsatz_eintrag(a: dict) -> dict:
 
 
 def umsatz_buchen(a: dict):
+    umsatz_eintrag_buchen(umsatz_eintrag(a))
+
+
+def umsatz_eintrag_buchen(e: dict):
+    """Eine Zahlung ins Umsatzbuch (jede nur einmal)."""
     with umsatz_sperre:
         alle = lade_umsatz()
-        if not any(e["id"] == a["id"] for e in alle):
-            alle.append(umsatz_eintrag(a))
+        if not any(x["id"] == e["id"] for x in alle):
+            alle.append(e)
             json_speichern(UMSATZ_DATEI, alle)
+
+
+def umsatz_stornieren(eid: str):
+    """Erstattete Zahlung (z. B. stornierte WinOLS-Bestellung) nicht mehr mitzaehlen - bleibt aber im Buch stehen."""
+    with umsatz_sperre:
+        alle = lade_umsatz()
+        for x in alle:
+            if x["id"] == eid:
+                x["storniert"] = True
+        json_speichern(UMSATZ_DATEI, alle)
 
 
 def umsatz_buchungen() -> list:
@@ -2368,11 +2987,11 @@ def umsatz_auswertung(heute=None) -> dict:
     namen = option_namen()
     for b in buchungen:
         k = (b.get("am") or "")[:7]
-        if k not in monate:
+        if k not in monate or b.get("storniert"):
             continue
         monate[k]["umsatz"] += b["betrag"]
         monate[k]["anzahl"] += 1
-        name = namen[b["option"]] if b.get("option") else "Sonstiges"
+        name = b.get("name") or (namen[b["option"]] if b.get("option") else "Sonstiges")
         loesungen.setdefault(name, {"umsatz": 0, "anzahl": 0})
         loesungen[name]["umsatz"] += b["betrag"]
         loesungen[name]["anzahl"] += 1
@@ -4172,7 +4791,7 @@ def update_pruefen(ordner: Path = None) -> list:
 # "videos": Ordner des frueheren Video-Bereichs (wieder ausgebaut) - bleibt geschuetzt, falls dort noch etwas liegt.
 GESCHUETZTE_DATEN = ("archiv", "auftraege", "eingang", "eigene", "sicherungen", "tickets", "videos", "config.json", "benutzer.json",
                      "index.json", "optionen.json", "loesung_namen.json", "installationen.json", "downloads.json",
-                     "kunden.json", "umsatz.json", ".secret_key")
+                     "kunden.json", "umsatz.json", "shop.json", "bestellungen.json", ".secret_key")
 
 
 def update_installieren(ordner: Path = None):
@@ -4247,6 +4866,40 @@ def einstellungen():
                     aenderung["stripe_webhook_secret"] = geheim
                 speichere_config(aenderung)
                 flash("Stripe gespeichert. Jetzt „Stripe testen“ drücken." if aenderung else "Nichts geändert.")
+        elif aktion == "evc":
+            nutzer = re.sub(r"\s+", "", request.form.get("evc_nutzer", ""))
+            apiid = request.form.get("evc_apiid", "").strip()
+            kennwort = request.form.get("evc_passwort", "").strip()
+            if nutzer and not nutzer.isdigit():
+                flash("Die EVC-Kontonummer besteht nur aus Ziffern.")
+            else:
+                aenderung = {"evc_auto": request.form.get("evc_auto") == "1"}
+                if nutzer:
+                    aenderung["evc_nutzer"] = nutzer
+                if apiid:
+                    aenderung["evc_apiid"] = apiid[:60]
+                if kennwort:
+                    aenderung["evc_passwort"] = kennwort[:200]
+                speichere_config(aenderung)
+                flash("EVC gespeichert. Jetzt „Verbindung testen“ drücken." if evc_zugang() else
+                      "Gespeichert – für das automatische Buchen fehlen noch API-ID, EVC-Kontonummer oder API-Kennwort.")
+        elif aktion == "evc_test":
+            try:
+                wert, meldung = evc_wert("checkevccustomer", customer="33333")
+                liste, _ = evc_wert("listcustomers")
+                anzahl = len(liste) if isinstance(liste, list) else 0
+                flash(f"✓ Verbindung zu EVC klappt (Testkunde 33333: {meldung or ('gefunden' if wert else wert)}). "
+                      f"Du hast {anzahl} persönliche Kunden bei EVC.")
+            except EvcFehler as e:
+                flash(f"EVC sagt: {e} – bitte EVC-Kontonummer und API-Kennwort prüfen.")
+            except RuntimeError as e:
+                flash(f"EVC-Test fehlgeschlagen: {e}")
+        elif aktion == "evc_aus":
+            cfg = lade_config()
+            for k in ("evc_apiid", "evc_nutzer", "evc_passwort", "evc_auto"):
+                cfg.pop(k, None)
+            json_speichern(CONFIG_DATEI, cfg)
+            flash("EVC-Zugang entfernt – Credits buchst du jetzt wieder von Hand.")
         elif aktion == "stripe_test":
             try:
                 stripe_anfrage("GET", "/balance")
@@ -4807,6 +5460,7 @@ document.getElementById('zurueck-programm').addEventListener('mousedown',functio
 <a href="{{ url_for('admin') }}"{{ ' class=an' if ep in ('admin','auftrag_ansicht','auftrag_suche') }}><svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>Aufträge</a>
 <a href="{{ url_for('admin_tickets') }}"{{ ' class=an' if ep in ('admin_tickets','admin_ticket') }}><svg viewBox="0 0 24 24"><path d="M4 14v-2a8 8 0 0 1 16 0v2"/><rect x="3" y="13" width="4" height="6" rx="1.5"/><rect x="17" y="13" width="4" height="6" rx="1.5"/></svg>Tickets{% if tickets_offen %}<i>{{ tickets_offen }}</i>{% endif %}</a>
 <a href="{{ url_for('admin_kunden') }}"{{ ' class=an' if ep == 'admin_kunden' }}><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18.5 14.3c1.8.8 3 2.8 3 5.7"/></svg>Kunden</a>
+<a href="{{ url_for('admin_shop') }}"{{ ' class=an' if ep == 'admin_shop' }}><svg viewBox="0 0 24 24"><path d="M3 4h2l2.4 11.2a1.5 1.5 0 0 0 1.5 1.2h8.6a1.5 1.5 0 0 0 1.5-1.1L21 8H6.2"/><circle cx="9.5" cy="20" r="1.3"/><circle cx="17" cy="20" r="1.3"/></svg>WinOLS-Credits{% if shop_offen %}<i>{{ shop_offen }}</i>{% endif %}</a>
 <a href="{{ url_for('admin_rundmail') }}"{{ ' class=an' if ep == 'admin_rundmail' }}><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3.5 7 8.5 6 8.5-6"/></svg>Rundmail</a>
 <a href="{{ url_for('admin_umsatz') }}"{{ ' class=an' if ep == 'admin_umsatz' }}><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>Umsatz</a>
 <a href="{{ url_for('admin_archiv') }}"{{ ' class=an' if ep == 'admin_archiv' }}><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/></svg>Archiv</a>
@@ -4821,9 +5475,10 @@ document.getElementById('zurueck-programm').addEventListener('mousedown',functio
 <a href="{{ url_for('admin_tickets') }}"{{ ' class=an' if ep in ('admin_tickets','admin_ticket') }}><svg viewBox="0 0 24 24"><path d="M4 14v-2a8 8 0 0 1 16 0v2"/><rect x="3" y="13" width="4" height="6" rx="1.5"/><rect x="17" y="13" width="4" height="6" rx="1.5"/></svg><span>Tickets</span>{% if tickets_offen %}<i>{{ tickets_offen }}</i>{% endif %}</a>
 <a href="{{ url_for('admin_kunden') }}"{{ ' class=an' if ep == 'admin_kunden' }}><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18.5 14.3c1.8.8 3 2.8 3 5.7"/></svg><span>Kunden</span></a>
 <a href="{{ url_for('admin_umsatz') }}"{{ ' class=an' if ep == 'admin_umsatz' }}><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg><span>Umsatz</span></a>
-<button type="button" id="aa-mehr"{{ ' class=an' if ep in ('admin_archiv','sortieren','einstellungen','admin_rundmail') or ep.startswith('eigenes_file') }}><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg><span>Mehr</span>{% if zu_sortieren %}<i>{{ zu_sortieren }}</i>{% endif %}</button>
+<button type="button" id="aa-mehr"{{ ' class=an' if ep in ('admin_archiv','sortieren','einstellungen','admin_rundmail','admin_shop') or ep.startswith('eigenes_file') }}><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg><span>Mehr</span>{% if zu_sortieren %}<i>{{ zu_sortieren }}</i>{% endif %}</button>
 </nav>
 <div class="aa-blatt" id="aa-blatt" hidden><div class="aa-blatt-karte" role="dialog" aria-modal="true" aria-label="Mehr"><span class="aa-griff"></span>
+<a href="{{ url_for('admin_shop') }}"><svg viewBox="0 0 24 24"><path d="M3 4h2l2.4 11.2a1.5 1.5 0 0 0 1.5 1.2h8.6a1.5 1.5 0 0 0 1.5-1.1L21 8H6.2"/><circle cx="9.5" cy="20" r="1.3"/><circle cx="17" cy="20" r="1.3"/></svg>WinOLS-Credits{% if shop_offen %}<b>{{ shop_offen }}</b>{% endif %}</a>
 <a href="{{ url_for('admin_rundmail') }}"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3.5 7 8.5 6 8.5-6"/></svg>Rundmail an alle</a>
 <a href="{{ url_for('admin_archiv') }}"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/></svg>Archiv</a>
 <a href="{{ url_for('admin_archiv') }}#preise"><svg viewBox="0 0 24 24"><path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.5"/></svg>Preise</a>
@@ -4841,6 +5496,7 @@ b.addEventListener('click',function(e){if(e.target===b||e.target.closest('a'))b.
 <a href="{{ url_for('admin') }}"{{ ' class=an' if ep in ('admin','auftrag_ansicht') }}>Aufträge</a>
 <a href="{{ url_for('admin_tickets') }}"{{ ' class=an' if ep in ('admin_tickets','admin_ticket') }}>Tickets{% if tickets_offen %} ({{ tickets_offen }}){% endif %}</a>
 <a href="{{ url_for('admin_kunden') }}"{{ ' class=an' if ep == 'admin_kunden' }}>Kunden</a>
+<a href="{{ url_for('admin_shop') }}"{{ ' class=an' if ep == 'admin_shop' }}>WinOLS-Credits{% if shop_offen %} ({{ shop_offen }}){% endif %}</a>
 <a href="{{ url_for('admin_rundmail') }}"{{ ' class=an' if ep == 'admin_rundmail' }}>Rundmail</a>
 <a href="{{ url_for('admin_umsatz') }}"{{ ' class=an' if ep == 'admin_umsatz' }}>Umsatz</a>
 <a href="{{ url_for('admin_archiv') }}"{{ ' class=an' if ep == 'admin_archiv' }}>Archiv</a>
@@ -5129,6 +5785,9 @@ jemand mit demselben File, kannst du es nach dem Prüfen mit einem Klick schicke
 {% endblock %}""",
 
 "admin.html": """{% extends "basis.html" %}{% block inhalt %}
+{% if shop_offen %}<a class="karte shop-hinweis" href="{{ url_for('admin_shop') }}#erledigen"><b>🛒 {{ shop_offen }} Credit-Bestellung{{ 'en' if shop_offen > 1 }} bezahlt</b>
+<span class="leise">Bitte die WinOLS-Credits buchen und als erledigt markieren →</span></a>
+<style>.shop-hinweis{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;text-decoration:none;color:inherit;border-left:2px solid var(--m-warn,#e0a63a)}</style>{% endif %}
 <div class="raster" style="margin-bottom:22px">
 <div class="karte kpi orange"><span class="kpi-ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg></span><div class="leise">Warten auf Freigabe</div><div class="zahl">{{ wartend|rejectattr('typ', 'equalto', 'anfrage')|list|length }}</div></div>
 <div class="karte kpi lila"><span class="kpi-ico"><svg viewBox="0 0 24 24"><path d="M4 7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2a2 2 0 0 0 0-4z"/><path d="M12 9v4M10 11h4"/></svg></span><div class="leise">Offene Anfragen</div><div class="zahl">{{ wartend|selectattr('typ', 'equalto', 'anfrage')|list|length }}</div></div>
@@ -5684,6 +6343,144 @@ document.querySelectorAll('#kunden-tabelle tr[data-name]').forEach(function(r){r
 </div>
 {% endblock %}""",
 
+"shop.html": """{% extends "basis.html" %}{% block inhalt %}
+{% set kl = {'OFFEN': 'ENTWURF', 'BEZAHLT': 'WARTET', 'ERLEDIGT': 'FREIGEGEBEN', 'STORNIERT': 'ABGELEHNT'} %}
+{% macro datum(z) %}{{ z[8:10] }}.{{ z[5:7] }}.{{ z[:4] }} · {{ z[11:16] }}{% endmacro %}
+{% macro produktform(p) %}<form method="post" action="{{ url_for('admin_shop') }}" class="sp-form">
+<input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="aktion" value="produkt"><input type="hidden" name="id" value="{{ p.id if p else '' }}">
+<div class="sp-raster">
+<label><span>Anzahl Credits *</span><input type="number" name="credits" min="1" max="1000000" value="{{ p.credits if p else '' }}" placeholder="z. B. 50" required></label>
+<label><span>Preis in € *</span><input type="text" name="preis" inputmode="decimal" value="{{ '%.2f'|format(p.preis / 100)|replace('.', ',') if p else '' }}" placeholder="z. B. 49,00" required></label>
+<label><span>Höchstmenge pro Bestellung</span><input type="number" name="max_menge" min="1" max="50" value="{{ p.max_menge if p else 10 }}"></label>
+<label class="sp-breit"><span>Name <i class="leise">(leer = „50 WinOLS-Credits“)</i></span><input type="text" name="name" maxlength="60" value="{{ p.name if p else '' }}" placeholder="z. B. 50 WinOLS-Credits"></label>
+<label class="sp-breit"><span>Beschreibung <i class="leise">(optional, sieht der Kunde)</i></span><textarea name="beschreibung" rows="2" maxlength="500" placeholder="z. B. Beliebtestes Paket – reicht für etwa 5 Projekte.">{{ p.beschreibung if p else '' }}</textarea></label>
+</div>
+<div class="sp-haken"><label><input type="checkbox" name="aktiv" value="1"{{ ' checked' if not p or p.aktiv }}> Im Portal anzeigen</label>
+<span class="leise" style="font-size:13px">Die WinOLS-Kundennummer muss der Kunde immer angeben.</span></div>
+<button class="btn{{ ' grau' if p }}">{{ 'Änderungen speichern' if p else '+ Credit-Paket anlegen' }}</button></form>{% endmacro %}
+
+<div class="karte"><h1>WinOLS-Credits</h1>
+<p class="leise" style="margin-top:-8px">Hier verkaufst du als WinOLS-Reseller Credits. Kunden kaufen im Portal unter „WinOLS Credits“ ein Paket und geben ihre
+WinOLS-Kundennummer an{% if zahlung %}, bezahlt wird direkt über Stripe (Rechnung kommt per E-Mail){% endif %}.
+{% if evc_auto %}Nach der Zahlung werden die Credits automatisch über EVC gebucht – klappt das einmal nicht, steht die Bestellung unten unter „Zu erledigen“.
+{% else %}Danach buchst du die Credits auf ihre Kundennummer und markierst die Bestellung hier als erledigt.{% endif %}
+Der Kunde bekommt eine E-Mail und kann in WinOLS Projekte bei dir kaufen.</p>
+{% if not zahlung %}<div class="meldung">Die Online-Bezahlung ist noch nicht eingerichtet. Kunden können trotzdem bestellen – du meldest dich dann
+mit den Zahlungsdaten und verbuchst die Zahlung hier von Hand. Für die Bezahlung per Karte, Apple Pay, PayPal …:
+<a href="{{ url_for('einstellungen') }}#stripe">Einstellungen → Bezahlen mit Stripe</a>.</div>{% endif %}
+<p style="margin:12px 0 0">Automatisch buchen über EVC: {% if evc_auto %}<span class="status s-FREIGEGEBEN">an</span> – nach der Zahlung
+landen die Credits sofort auf dem WinOLS-Konto des Kunden.{% elif evc_zugang %}<span class="status s-ENTWURF">aus</span> – EVC-Zugang ist eingetragen,
+automatisches Buchen aber ausgeschaltet.{% else %}<span class="status s-ENTWURF">aus</span> – du buchst von Hand.{% endif %}
+<a href="{{ url_for('einstellungen') }}#evc">Einstellungen →</a></p>
+<div class="sp-kpi"><a href="#erledigen"><b>{{ zu_erledigen|length }}</b><span>zu erledigen</span></a>
+<a href="#unbezahlt"><b>{{ unbezahlt|length }}</b><span>Bezahlung offen</span></a>
+<a href="#produkte"><b>{{ produkte|selectattr('aktiv')|list|length }}</b><span>Pakete im Portal</span></a></div></div>
+
+<div class="karte" id="erledigen"><h2>Zu erledigen</h2>
+{% for b in zu_erledigen %}<div class="sb">
+<div class="sb-kopf"><b>{{ b.credits_gesamt }} Credits buchen</b><span class="status s-WARTET">Bezahlt</span>
+<span class="leise">{{ b.menge }} × {{ b.produkt_name }} · {{ euro(b.betrag) }} · {{ datum(b.bezahlt_am or b.zeit) }} · Nr. {{ b.id[:8]|upper }}</span></div>
+<table class="sb-daten"><tr><th>Kunde</th><td>{% if b.konto and not b.konto.startswith('gelöscht:') %}<a href="{{ url_for('admin_kunden') }}#k-{{ b.konto }}"><b>{{ konto_name(b.konto) }}</b></a>{% else %}<span class="leise">gelöschtes Konto</span>{% endif %}</td></tr>
+<tr><th>{{ b.angabe_titel }}</th><td>{% if b.angabe %}<code class="sb-angabe">{{ b.angabe }}</code> <button type="button" class="btn grau klein sb-kopieren" data-text="{{ b.angabe }}">Kopieren</button>{% else %}<span class="leise">nicht angegeben</span>{% endif %}</td></tr>
+{% if b.nachricht %}<tr><th>Nachricht</th><td style="white-space:pre-wrap">{{ b.nachricht }}</td></tr>{% endif %}
+<tr><th>Zahlung</th><td class="leise">{{ b.zahlung_id }}</td></tr>
+{% set e = b.evc or {} %}{% set unklar = e.status == 'unklar' or (e.status == 'laeuft' and e.zeit < evc_alt) %}
+{% if e.status %}<tr><th>EVC</th><td>{% if e.status == 'laeuft' and not unklar %}<span class="status s-WARTET">wird gerade gebucht …</span>
+{% elif unklar %}<span class="status s-ABGELEHNT">Antwort unklar</span> {{ e.meldung }} – bitte bei EVC nachsehen, ob die Credits gebucht sind
+{% elif e.status == 'fehler' %}<span class="status s-ABGELEHNT">nicht gebucht</span> {{ e.meldung }}{% if evc_auto %} · wird alle 10 Minuten erneut versucht ({{ e.versuche }}×){% endif %}
+{% endif %}</td></tr>{% endif %}</table>
+{% if evc_zugang %}<div class="sb-evc">
+{% if unklar %}<form method="post" action="{{ url_for('admin_shop_bestellung', bid=b.id) }}" class="inline">
+<input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="aktion" value="evc_verlauf">
+<button class="btn grau klein">Bei EVC nachsehen</button></form>
+<form method="post" action="{{ url_for('admin_shop_bestellung', bid=b.id) }}" class="inline">
+<input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="aktion" value="evc_nochmal">
+<label class="sb-haken" style="display:inline-flex;margin:0 8px 0 0"><input type="checkbox" name="geprueft" value="1"> bei EVC geprüft: noch nicht gebucht</label>
+<button class="btn klein">Nochmal über EVC buchen</button></form>
+{% elif e.status != 'laeuft' %}<form method="post" action="{{ url_for('admin_shop_bestellung', bid=b.id) }}" class="inline"
+onsubmit="return confirm('Jetzt {{ b.credits_gesamt }} Credits über EVC auf Kundennummer {{ b.angabe }} buchen?')">
+<input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="aktion" value="evc_buchen">
+<button class="btn klein">Jetzt über EVC buchen</button></form>
+<form method="post" action="{{ url_for('admin_shop_bestellung', bid=b.id) }}" class="inline">
+<input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="aktion" value="evc_verlauf">
+<button class="btn grau klein">Bei EVC nachsehen</button></form>{% endif %}
+</div>{% endif %}
+<form method="post" action="{{ url_for('admin_shop_bestellung', bid=b.id) }}">
+<input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="aktion" value="erledigt">
+<label class="feld">{% if evc_zugang %}Von Hand gebucht? {% endif %}Nachricht an den Kunden <span class="leise">(kommt per E-Mail und steht bei seiner Bestellung)</span></label>
+<textarea name="lieferung" rows="2" maxlength="1000">{{ vorschlag(b) }}</textarea>
+<button class="btn gruen">✓ Erledigt – Kunde benachrichtigen</button></form>
+<details class="sb-storno"><summary>Stornieren …</summary>
+<form method="post" action="{{ url_for('admin_shop_bestellung', bid=b.id) }}" onsubmit="return confirm('Bestellung wirklich stornieren?')">
+<input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="aktion" value="storno">
+<input type="text" name="grund" maxlength="300" placeholder="Grund (sieht der Kunde), z. B. WinOLS-Kundennummer nicht gefunden">
+<label class="sb-haken"><input type="checkbox" name="erstattet" value="1"> Das Geld ist erstattet (bei Stripe unter Zahlungen → „Erstatten“)</label>
+<button class="btn grau klein">Bestellung stornieren</button></form></details>
+</div>{% else %}<p class="leise">Nichts zu tun – alle bezahlten Bestellungen sind erledigt.</p>{% endfor %}</div>
+
+<div class="karte" id="unbezahlt"><h2>Bezahlung offen</h2>
+<p class="leise" style="margin-top:-6px">Bestellungen, die noch nicht bezahlt sind – z. B. Bezahlseite abgebrochen{{ ' oder ohne Online-Bezahlung' if not zahlung }}.
+Kommt das Geld anders (Überweisung, bar), verbuchst du es hier von Hand.</p>
+{% if unbezahlt %}<div class="tabelle"><table><tr><th>Datum</th><th>Kunde</th><th>Produkt</th><th>Summe</th><th>Angabe</th><th></th></tr>
+{% for b in unbezahlt %}<tr><td>{{ datum(b.zeit) }}</td><td>{{ konto_name(b.konto) if b.konto and not b.konto.startswith('gelöscht:') else 'gelöschtes Konto' }}</td>
+<td>{{ b.menge }} × {{ b.produkt_name }} <span class="leise">({{ b.credits_gesamt }} Credits)</span></td><td style="white-space:nowrap">{{ euro(b.summe) }}</td><td><code>{{ b.angabe or '–' }}</code></td>
+<td style="white-space:nowrap"><form method="post" action="{{ url_for('admin_shop_bestellung', bid=b.id) }}" class="inline" onsubmit="return confirm('Zahlung über {{ euro(b.summe) }} wirklich erhalten?')">
+<input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="aktion" value="bezahlt"><button class="btn klein">Zahlung erhalten</button></form>
+<form method="post" action="{{ url_for('admin_shop_bestellung', bid=b.id) }}" class="inline" onsubmit="return confirm('Bestellung stornieren?')">
+<input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="aktion" value="storno"><button class="btn grau klein">Stornieren</button></form></td></tr>{% endfor %}
+</table></div>{% else %}<p class="leise">Keine offenen Zahlungen.</p>{% endif %}</div>
+
+<div class="karte" id="produkte"><h2>Credit-Pakete</h2>
+<p class="leise" style="margin-top:-6px">Was Kunden im Portal kaufen können. Preise sind Endpreise (Kleinunternehmer, § 19 UStG). Ausgeblendete Pakete
+sehen Kunden nicht; Löschen ändert nichts an bestehenden Bestellungen.</p>
+{% if produkte %}<div class="sp-liste">{% for p in produkte %}<details class="sp-zeile">
+<summary><b>{{ p.name }}</b><span class="leise">{{ p.credits }} Credits</span><span class="sp-preis">{{ euro(p.preis) }}</span>
+{% if p.aktiv %}<span class="status s-FREIGEGEBEN">im Portal</span>{% else %}<span class="status s-ENTWURF">ausgeblendet</span>{% endif %}
+<span class="sp-pfeil">Bearbeiten</span></summary>
+<div class="sp-inhalt">{{ produktform(p) }}
+<div class="sp-aktionen">{% for a, t in [('hoch', '↑ nach oben'), ('runter', '↓ nach unten')] %}<form method="post" action="{{ url_for('admin_shop') }}" class="inline">
+<input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="aktion" value="{{ a }}"><input type="hidden" name="id" value="{{ p.id }}">
+<button class="btn grau klein"{{ ' disabled' if (a == 'hoch' and loop.first and produkte[0].id == p.id) or (a == 'runter' and produkte[-1].id == p.id) }}>{{ t }}</button></form>{% endfor %}
+<form method="post" action="{{ url_for('admin_shop') }}" class="inline" onsubmit="return confirm('Paket „{{ p.name }}“ löschen? Bestehende Bestellungen bleiben.')">
+<input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="aktion" value="loeschen"><input type="hidden" name="id" value="{{ p.id }}">
+<button class="btn grau klein">Löschen</button></form></div></div></details>{% endfor %}</div>{% endif %}
+<details class="sp-neu"{{ ' open' if not produkte }}><summary class="btn">+ Neues Credit-Paket</summary><div class="sp-inhalt">{{ produktform(None) }}</div></details></div>
+
+<div class="karte"><h2>Erledigt &amp; storniert</h2>
+{% if fertig %}<div class="tabelle"><table><tr><th>Datum</th><th>Kunde</th><th>Produkt</th><th>Summe</th><th>Status</th><th>Angabe</th></tr>
+{% for b in fertig %}<tr><td>{{ datum(b.erledigt_am or b.storniert_am or b.zeit) }}</td>
+<td>{{ konto_name(b.konto) if b.konto and not b.konto.startswith('gelöscht:') else 'gelöschtes Konto' }}</td>
+<td>{{ b.menge }} × {{ b.produkt_name }} <span class="leise">({{ b.credits_gesamt }} Credits)</span></td><td style="white-space:nowrap">{{ euro(b.summe) }}</td>
+<td><span class="status s-{{ kl[b.status] }}" title="{{ b.lieferung or b.grund }}">{{ status_text[b.status] }}</span>{% if (b.evc or {}).status == 'gebucht' %}
+<span class="leise" style="font-size:12px">automatisch</span>{% endif %}</td><td><code>{{ b.angabe or '–' }}</code></td></tr>{% endfor %}
+</table></div>{% else %}<p class="leise">Noch keine.</p>{% endif %}</div>
+<style>
+.sp-kpi{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:16px}
+.sp-kpi a{display:flex;flex-direction:column;gap:2px;padding:14px 16px;border:1px solid var(--m-linie,#2a2a2f);border-radius:6px;text-decoration:none;color:inherit;background:var(--m-f2,#1a1a1d)}
+.sp-kpi b{font-size:30px;font-weight:800;line-height:1.1}.sp-kpi span{font-size:12.5px;color:var(--m-grau,#9a9893);text-transform:uppercase;letter-spacing:.06em}
+.sb{padding:16px 18px;margin-bottom:14px;border:1px solid var(--m-linie,#2a2a2f);border-left:2px solid var(--m-warn,#e0a63a);border-radius:6px;background:var(--m-f2,#1a1a1d)}
+.sb-kopf{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:10px}.sb-kopf b{font-size:17px}
+.sb-daten{margin:0 0 12px}.sb-daten th{width:190px}.sb-angabe{font-size:15px;color:#fff}
+.sb textarea{min-height:60px}.sb-storno{margin-top:12px}.sb-storno summary{cursor:pointer;color:var(--m-grau,#9a9893);font-size:13.5px}
+.sb-haken{display:flex;gap:8px;align-items:center;margin:4px 0 10px;font-size:13.5px}.sb-haken input{width:auto;margin:0}
+.sb-evc{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 14px}
+.sp-liste{display:flex;flex-direction:column;gap:8px;margin-bottom:16px}
+.sp-zeile{border:1px solid var(--m-linie,#2a2a2f);border-radius:6px;background:var(--m-f2,#1a1a1d)}
+.sp-zeile summary{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:12px 16px;cursor:pointer;list-style:none}
+.sp-zeile summary::-webkit-details-marker{display:none}.sp-preis{font-weight:700;margin-left:auto}
+.sp-pfeil{font-size:12.5px;color:var(--m-grau,#9a9893)}.sp-zeile[open] .sp-pfeil{color:var(--m-rot,#e3231b)}
+.sp-inhalt{padding:4px 16px 16px}.sp-neu summary{list-style:none;display:inline-flex}.sp-neu summary::-webkit-details-marker{display:none}
+.sp-neu[open] summary{margin-bottom:12px}
+.sp-raster{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 14px}.sp-raster label{display:flex;flex-direction:column;gap:4px;font-size:13.5px}
+.sp-raster input,.sp-raster select,.sp-raster textarea{margin:0}.sp-breit{grid-column:1/-1}
+.sp-haken{display:flex;flex-wrap:wrap;gap:18px;margin:12px 0}.sp-haken label{display:flex;gap:8px;align-items:center;font-size:14px;cursor:pointer}
+.sp-haken input{width:auto;margin:0}.sp-aktionen{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;padding-top:12px;border-top:1px solid var(--m-linie,#2a2a2f)}
+@media (max-width:700px){.sp-raster{grid-template-columns:1fr}.sp-kpi{grid-template-columns:1fr 1fr 1fr}.sp-kpi b{font-size:24px}.sb-daten th{width:auto}}
+</style>
+<script>document.querySelectorAll('.sb-kopieren').forEach(function(k){k.addEventListener('click',function(){
+navigator.clipboard&&navigator.clipboard.writeText(k.dataset.text).then(function(){k.textContent='Kopiert ✓';setTimeout(function(){k.textContent='Kopieren';},1800);});});});</script>
+{% endblock %}""",
+
 "rundmail.html": """{% extends "basis.html" %}{% block inhalt %}
 <div class="karte"><h1>Rundmail an alle Kunden</h1>
 <p class="leise" style="margin-top:-8px">Geht an <b>{{ anzahl }}</b> Kundenkonto/Kundenkonten (gesperrte nicht). Jeder bekommt die E-Mail einzeln –
@@ -6064,6 +6861,31 @@ Ereignisse <code>checkout.session.completed</code> und <code>checkout.session.as
 <div class="hinweis">Die Schlüssel werden nur hier auf deinem Server gespeichert und nicht angezeigt. Bitte nirgendwo sonst weitergeben.
 Ablauf: Kunde bestellt → du gibst frei → Kunde bezahlt bei Stripe → Download wird automatisch freigeschaltet. Stripe schickt dem Kunden eine Rechnung per E-Mail.</div></div>
 
+<div class="karte" id="evc"><h2>WinOLS-Credits automatisch buchen (EVC)</h2>
+<p class="leise" style="margin-top:-6px">Status: {% if cfg.evc_apiid and cfg.evc_nutzer and cfg.evc_passwort %}{% if cfg.evc_auto %}<span class="status s-FREIGEGEBEN">an</span> –
+nach der Zahlung bucht der Server die Credits sofort über die EVC-Reseller-API{% else %}<span class="status s-ENTWURF">Zugang eingetragen, automatisch aus</span>{% endif %}
+{% else %}<span class="status s-ENTWURF">aus</span> – du buchst die Credits von Hand bei EVC{% endif %}</p>
+<form method="post"><input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="aktion" value="evc">
+<label class="feld">API-ID (steht in der EVC-API-Dokumentation unter „apiid“)</label>
+<input type="password" name="evc_apiid" autocomplete="off" placeholder="{{ 'gespeichert ✓ – leer lassen zum Behalten' if cfg.evc_apiid else 'apiid aus der Dokumentation' }}">
+<label class="feld">Deine EVC-Kontonummer (username)</label>
+<input type="text" name="evc_nutzer" value="{{ cfg.evc_nutzer or '' }}" inputmode="numeric" autocomplete="off" placeholder="z. B. 123456" style="max-width:220px">
+<label class="feld">API-Kennwort (nicht dein evc.de-Passwort)</label>
+<input type="password" name="evc_passwort" autocomplete="off" placeholder="{{ 'gespeichert ✓ – leer lassen zum Behalten' if cfg.evc_passwort else 'API-Kennwort' }}">
+<label style="display:flex;gap:10px;align-items:center;margin:14px 0;cursor:pointer"><input type="checkbox" name="evc_auto" value="1"{{ ' checked' if cfg.evc_auto }} style="width:auto;margin:0">
+<span><b>Credits nach der Zahlung automatisch buchen</b></span></label>
+<button class="btn">Speichern</button></form>
+<form method="post" class="inline" style="margin-top:12px"><input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="aktion" value="evc_test">
+<button class="btn gruen">Verbindung testen</button></form>
+{% if cfg.evc_apiid or cfg.evc_passwort %}<form method="post" class="inline" onsubmit="return confirm('EVC-Zugang wirklich entfernen? Danach buchst du wieder von Hand.')">
+<input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="aktion" value="evc_aus">
+<button class="btn grau">EVC-Zugang entfernen</button></form>{% endif %}
+<div class="hinweis">Die Daten findest du bei evc.de → Konto → Reseller → <b>Webshop Integration (API)</b>. Das API-Kennwort wird nur hier
+auf deinem Server gespeichert und nie angezeigt. Hast du es schon einmal irgendwo gezeigt (z. B. in einem Screenshot), erzeuge dort
+ein neues und trag es hier ein. Der Test fragt nur den EVC-Testkunden 33333 ab und bucht nichts.
+Ablauf: Kunde gibt seine WinOLS-Kundennummer ein → die Seite prüft sie bei EVC (neue Kunden bekommen von EVC einmal eine Bestätigungs-E-Mail)
+→ Kunde bezahlt → die Credits werden sofort gebucht, der Kunde bekommt eine E-Mail. Klappt das Buchen nicht, bekommst du eine Telegram-Nachricht.</div></div>
+
 <div class="karte" id="mail"><h2>E-Mails an Kunden</h2>
 <p class="leise" style="margin-top:-6px">Status: {% if cfg.smtp_host and cfg.smtp_absender %}<span class="status s-FREIGEGEBEN">aktiv</span> – Absender {{ cfg.smtp_absender }}
 {% else %}<span class="status s-ENTWURF">aus</span> – ohne Postfach gibt es kein „Passwort vergessen“ und keine Benachrichtigungen per E-Mail{% endif %}</p>
@@ -6182,7 +7004,8 @@ def globale():
             "firma": lade_config().get("firmenname") or PROGRAMM_NAME,
             "im_programm": ist_programm(), "programm_name": PROGRAMM_NAME, "ecu_text": ecu_text, "admin_app": ist_admin_app(),
             "zu_sortieren": eingang_anzahl() if session.get("admin") else 0,
-            "tickets_offen": sum(1 for t in alle_tickets() if t["status"] == "OFFEN") if session.get("admin") else 0}
+            "tickets_offen": sum(1 for t in alle_tickets() if t["status"] == "OFFEN") if session.get("admin") else 0,
+            "shop_offen": sum(1 for b in lade_bestellungen() if b.get("status") == "BEZAHLT") if session.get("admin") else 0}
 
 
 # ---------------------------------------------------------------------------
@@ -6331,6 +7154,7 @@ if __name__ == "__main__":
         einmalige_anpassungen()
         threading.Thread(target=telegram_schleife, daemon=True).start()
         threading.Thread(target=hintergrund, daemon=True).start()
+        threading.Thread(target=evc_schleife, daemon=True).start()
         threading.Thread(target=homepage_schleife, daemon=True).start()
         threading.Thread(target=oneclick.lade_index, daemon=True).start()   # nach einem Update gleich im Hintergrund neu einlesen
         host = os.environ.get("ONECLICK_HOST", "0.0.0.0")

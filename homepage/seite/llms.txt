@@ -72,6 +72,9 @@ Ja, für VAG-Fahrzeuge: 2-Step / Launch Control, Antilag und No-Lift-Shift für 
 ### Arbeitet ihr wirklich in WinOLS?
 Ja. Jedes File wird in einer lizenzierten WinOLS-5-Umgebung des Herstellers EVC bearbeitet. Unsere Lizenz können Sie selbst prüfen: über den Link „WinOLS-Lizenzcheck“ unten auf der Seite.
 
+### Kann ich bei euch WinOLS-Credits kaufen?
+Ja – wir sind WinOLS-Reseller. Wählen Sie in OneClick Solutions unter „WinOLS Credits“ ein Paket, geben Sie Ihre WinOLS-Kundennummer ein und bezahlen Sie online. Die Credits werden direkt auf Ihr WinOLS-Konto gebucht; damit kaufen Sie in WinOLS Projekte bei uns. Beim ersten Kauf schickt Ihnen EVC einmalig eine E-Mail zur Bestätigung.
+
 ### Muss ich die Checksumme korrigieren?
 Ja. Lassen Sie die Checksumme beim Schreiben von Ihrem Flash-Tool korrigieren – das machen die gängigen Tools automatisch.
 

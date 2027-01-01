@@ -1,5 +1,5 @@
 Allgemeine Geschäftsbedingungen von GH-MAPPING für das Programm OneClick Solutions
-Stand: Oktober 2026
+Stand: Januar 2027
 
 ## § 1 Geltungsbereich
 Diese AGB gelten für alle Leistungen von Luisa Neuer, GH-MAPPING, Hachenburgerstraße 3, 56269 Dierdorf (nachfolgend „GH-MAPPING“) im Bereich Kennfeldoptimierung („Fileservice“), die über das Programm OneClick Solutions (oneclicksoulution.gh-mapping.de, nachfolgend „Programm“) beauftragt werden. Abweichende Bedingungen des Kunden gelten nur bei ausdrücklicher schriftlicher Zustimmung.
@@ -39,5 +39,11 @@ Kennfeldoptimierungen können Emissions- und Zulassungsvorschriften berühren. D
 ## § 10 Nutzungsrechte
 Der Kunde erhält ein einfaches, nicht übertragbares Recht, das File für das Fahrzeug zu nutzen, dessen Originaldatei er hochgeladen hat. Weitergabe, Vervielfältigung oder Weiterverkauf des Files sind nicht gestattet.
 
-## § 11 Schlussbestimmungen
+## § 11 WinOLS-Credits
+(1) GH-MAPPING verkauft als Reseller Credits für die Software WinOLS der EVC electronic GmbH. Mit den Credits kann der Kunde in WinOLS Projekte bei GH-MAPPING kaufen. Für die Nutzung von WinOLS und der Credits gelten zusätzlich die Bedingungen der EVC electronic GmbH.
+(2) Der Kunde wählt im Programm ein Credit-Paket und gibt seine WinOLS-Kundennummer an. Mit dem Abschluss der Bestellung gibt er ein Angebot ab; der Vertrag kommt mit erfolgreicher Zahlung zustande. Ist die Online-Bezahlung nicht verfügbar, teilt GH-MAPPING die Zahlungsdaten mit; der Vertrag kommt dann mit Eingang der Zahlung zustande.
+(3) Nach Zahlungseingang bucht GH-MAPPING die Credits – in der Regel automatisch – auf die angegebene WinOLS-Kundennummer und informiert den Kunden. Voraussetzung ist, dass der Kunde bei EVC als Kunde von GH-MAPPING eingetragen ist; dazu bestätigt er einmalig eine E-Mail von EVC. Für die Richtigkeit der Kundennummer ist der Kunde verantwortlich.
+(4) Für den Widerruf gilt § 7 entsprechend; die Ausführung beginnt mit der Buchung der Credits.
+
+## § 12 Schlussbestimmungen
 Es gilt deutsches Recht unter Ausschluss des UN-Kaufrechts; gegenüber Verbrauchern nur, soweit zwingende Verbraucherschutzvorschriften ihres Wohnsitzstaats nicht entgegenstehen. Gerichtsstand für Kaufleute ist Dierdorf. Sollten einzelne Bestimmungen unwirksam sein, bleibt der Vertrag im Übrigen wirksam.
