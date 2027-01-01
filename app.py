@@ -1560,13 +1560,15 @@ def konto_aus_anfrage():
 
 
 def konto_noetig(f):
-    """Kunden-Schnittstelle nur fuer angemeldete Kunden. Der Admin (Sitzung) darf immer."""
+    """Kunden-Schnittstelle nur fuer angemeldete Kunden. Der Admin (Sitzung) darf immer.
+    Ist im Portal ein Kundenkonto angemeldet, zaehlt dieses - auch wenn im selben Browser der Admin offen ist
+    (sonst wuerde z. B. eine Bestellung beim Testen ohne Konto ankommen)."""
     @wraps(f)
     def wrapper(*args, **kwargs):
-        if session.get("admin"):
+        gefunden = konto_aus_anfrage()
+        if not gefunden and session.get("admin"):
             g.konto = None
             return f(*args, **kwargs)
-        gefunden = konto_aus_anfrage()
         if not gefunden:
             return jsonify(fehler="Bitte melde dich an.", anmelden=True), 401
         g.konto = gefunden[0]
@@ -2035,7 +2037,7 @@ def api_shop_bestellen():
     if p is None or not p.get("aktiv"):
         return jsonify(fehler="Dieses Produkt gibt es gerade nicht mehr. Bitte die Seite neu laden."), 422
     if g.konto is None:
-        return jsonify(fehler="Bestellen geht nur mit einem Kundenkonto."), 422
+        return jsonify(fehler="Du bist gerade nur als Admin angemeldet. Zum Bestellen bitte im Portal mit einem Kundenkonto anmelden."), 422
     try:
         menge = int(daten.get("menge") or 1)
     except (TypeError, ValueError):

@@ -3103,3 +3103,19 @@ class ShopTests(WebTests):
         # EVC nicht erreichbar beim Bestellen: trotzdem bestellen lassen (Buchung wird nachgeholt)
         antworten["checkevccustomer"] = OSError("weg")
         self.assertEqual(self.kaufen(menge=1).status_code, 200)
+
+    def test_bestellen_wenn_admin_im_selben_browser(self):
+        # Admin ist angemeldet UND im Portal ein Kundenkonto -> die Bestellung gehoert dem Kundenkonto
+        a = self.admin()
+        self.paket(a)
+        pid = A.shop_produkte()[0]["id"]
+        daten = {"produkt": pid, "menge": 1, "angabe": "123456", "zustimmung": True}
+        r = a.post("/api/shop/bestellen", json=daten)   # der Test-Browser schickt das Kundenkonto mit (X-Konto)
+        self.assertEqual(r.status_code, 200, r.json)
+        self.assertEqual(A.bestellung_finden(r.json["bestellung"]["id"])["konto"], "kunde@example.com")
+        self.assertEqual(len(a.get("/api/shop").json["bestellungen"]), 1)
+        # nur Admin, kein Kundenkonto: klare Meldung
+        a.environ_base.pop("HTTP_X_KONTO", None)
+        r = a.post("/api/shop/bestellen", json=daten)
+        self.assertEqual(r.status_code, 422)
+        self.assertIn("nur als Admin angemeldet", r.json["fehler"])
